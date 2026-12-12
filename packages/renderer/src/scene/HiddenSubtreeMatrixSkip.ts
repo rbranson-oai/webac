@@ -36,9 +36,8 @@ import * as THREE from 'three';
 
 const STALE = Symbol('acSubtreeStale');
 const VISIBLE = Symbol('acVisible');
-const HOOKED = Symbol('acVisibleHooked');
 
-type Node = THREE.Object3D & { [STALE]?: boolean; [VISIBLE]?: boolean; [HOOKED]?: boolean };
+type Node = THREE.Object3D & { [STALE]?: boolean; [VISIBLE]?: boolean };
 
 const baseUpdateMatrixWorld = THREE.Object3D.prototype.updateMatrixWorld;
 
@@ -61,25 +60,21 @@ function updateOwn(o: THREE.Object3D, force: boolean): boolean {
   return force;
 }
 
-/** Shown again after a skipped stretch: bring the whole subtree up to date now. */
-function hookVisible(child: Node): void {
-  if (child[HOOKED]) return;
-  child[HOOKED] = true;
-  child[VISIBLE] = child.visible;
-  Object.defineProperty(child, 'visible', {
-    configurable: true,
-    enumerable: true,
-    get(this: Node) { return this[VISIBLE] === true; },
-    set(this: Node, v: boolean) {
-      const was = this[VISIBLE] === true;
-      this[VISIBLE] = v;
-      if (v && !was && this[STALE]) {
-        this[STALE] = false;
-        this.updateMatrixWorld(true);
-      }
-    },
-  });
-}
+// Leave three's plain visible property alone until we actually skip descendants.
+// In particular, leaves and objects that stay visible need no accessor on the
+// renderer's hot path. All skipped roots share the same getter and setter.
+const visibility: PropertyDescriptor = {
+  configurable: true,
+  enumerable: true,
+  get(this: Node) { return this[VISIBLE] === true; },
+  set(this: Node, v: boolean) {
+    this[VISIBLE] = v;
+    if (v && this[STALE]) {
+      this[STALE] = false;
+      this.updateMatrixWorld(true);
+    }
+  },
+};
 
 /** Number of top-level subtrees the last walk skipped (diagnostics / tests). */
 export function skippedSubtreeCount(scene: THREE.Scene): number {
@@ -90,9 +85,6 @@ export function skippedSubtreeCount(scene: THREE.Scene): number {
 export function installHiddenSubtreeMatrixSkip(scene: THREE.Scene): void {
   if (scene.userData.acHiddenSubtreeSkip) return;
   scene.userData.acHiddenSubtreeSkip = true;
-  for (const c of scene.children) hookVisible(c as Node);
-  scene.addEventListener('childadded', (e) => hookVisible((e as unknown as { child: Node }).child));
-
   scene.updateMatrixWorld = function updateMatrixWorldSkippingHidden(this: THREE.Scene, force?: boolean): void {
     if (force) { baseUpdateMatrixWorld.call(this, true); return; }
     const childForce = updateOwn(this, false);
@@ -102,11 +94,18 @@ export function installHiddenSubtreeMatrixSkip(scene: THREE.Scene): void {
       const child = children[i] as Node;
       if (child.visible || overridesUpdate(child)) {
         const stale = child[STALE] === true;
-        child[STALE] = false;
+        if (stale) child[STALE] = false;
         child.updateMatrixWorld(childForce || stale);
       } else {
         updateOwn(child, childForce);
-        if (child.children.length > 0) { child[STALE] = true; skipped++; }
+        if (child.children.length > 0) {
+          if (child[STALE] === undefined) {
+            child[VISIBLE] = child.visible;
+            Object.defineProperty(child, 'visible', visibility);
+          }
+          child[STALE] = true;
+          skipped++;
+        }
       }
     }
     this.userData.acSkippedSubtrees = skipped;

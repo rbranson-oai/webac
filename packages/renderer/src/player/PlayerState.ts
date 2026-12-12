@@ -19,6 +19,12 @@ import {
 import type { InventoryItem, Skill, PlayerStatMods } from '@ac/shared';
 import type { SkillBase } from '@ac/dat-parser';
 
+/** Both snapshots come from the same fixed set of stat getters. */
+function sameStats<T extends object>(a: T, b: T): boolean {
+  for (const k in a) if (a[k] !== b[k]) return false;
+  return true;
+}
+
 export interface CharacterInfo {
   name: string;
   heritage: number;
@@ -304,12 +310,47 @@ export class PlayerState {
     // STATS.enchantments-never-populated — the vitals' max is ACE's
     // CreatureVital.MaxValue: it needs this player's enchantment registry
     // (buffs, vitae) and PropertyInt mods (Enlightenment, GearMaxHealth).
-    this.vitals.setStatContext(() => ({ enchantments: this.enchantments, mods: this.statMods }));
+    // The HUD reads all three maxima with and without buffs on every frame.
+    // Resolve only the two inputs used by health, directly from the live map.
+    const player = this;
+    const context = {
+      get enchantments() { return player.enchantments; },
+      mods: {
+        get enlightenment() { return player.serverIntProps.get(PropertyInt.Enlightenment) ?? 0; },
+        get gearMaxHealth() { return player.serverIntProps.get(PropertyInt.GearMaxHealth) ?? 0; },
+      },
+    };
+    this.vitals.setStatContext(() => context);
   }
 
   /** The [SendOnLogin] PropertyInt inputs of the stat formulas (augs, Enlightenment, GearMaxHealth). */
   get statMods(): PlayerStatMods {
     return playerStatModsFromIntProps((key) => this.serverIntProps.get(key));
+  }
+
+  private lastSkillInputs?: {
+    skills: SkillSystem;
+    revision: number;
+    registryRevision: number;
+    attributes: Record<string, number>;
+    mods: PlayerStatMods;
+  };
+
+  /**
+   * Stable identity for the inputs to the skill list, including the values
+   * read from mutable attributes and the PropertyInt map. The DAT table is
+   * owned by the UI. A vital tick or XP grant alone leaves this key intact.
+   */
+  get skillValuesKey(): { readonly mods: PlayerStatMods } {
+    const prev = this.lastSkillInputs;
+    const { skills, statMods: mods } = this;
+    const { registryRevision } = this.enchantments;
+    const attributes = this.attributes.getAll();
+    if (prev && prev.skills === skills && prev.revision === skills.revision
+      && prev.registryRevision === registryRevision
+      && sameStats(prev.attributes, attributes) && sameStats(prev.mods, mods)) return prev;
+    this.lastSkillInputs = { skills, revision: skills.revision, registryRevision, attributes, mods };
+    return this.lastSkillInputs;
   }
 
   /** ACE CreatureAttribute.Current — the BUFFED attribute (CreatureAttribute.cs:139-155). */
@@ -323,13 +364,13 @@ export class PlayerState {
   }
 
   /** ACE CreatureSkill.Current — enchantments, vitae, augmentations (CreatureSkill.cs:154-195). */
-  getSkillCurrent(id: number, skillTable: Map<number, SkillBase>): number {
-    return getSkillCurrent(this.skills, id, skillTable, this.attributes, this.enchantments, this.statMods);
+  getSkillCurrent(id: number, skillTable: Map<number, SkillBase>, mods = this.statMods): number {
+    return getSkillCurrent(this.skills, id, skillTable, this.attributes, this.enchantments, mods);
   }
 
   /** ACE CreatureSkill.Base — unbuffed, with GetAugBonus_Base (CreatureSkill.cs:136-151). */
-  getSkillBase(id: number, skillTable: Map<number, SkillBase>): number {
-    return getSkillBaseValue(this.skills, id, skillTable, this.attributes, this.statMods);
+  getSkillBase(id: number, skillTable: Map<number, SkillBase>, mods = this.statMods): number {
+    return getSkillBaseValue(this.skills, id, skillTable, this.attributes, mods);
   }
 
   /**

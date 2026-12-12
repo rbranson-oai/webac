@@ -70,6 +70,35 @@ function makeInfo(overrides: Partial<ParticleEmitterInfo>): ParticleEmitterInfo 
 }
 
 describe('FAITHFUL.604: ParticleSystem ACE-exact physics', () => {
+  it('skips empty updates and limits pending matrix and alpha uploads to the latest active rows', () => {
+    const sys = new ParticleSystem(makeInfo({ birthrate: 0.25, maxParticles: 3 }));
+    const mesh = sys.meshes[0];
+    const alpha = mesh.geometry.getAttribute('instanceAlpha') as THREE.InstancedBufferAttribute;
+    // The renderer can still initialize the material on its first frame.
+    expect(mesh.visible).toBe(true);
+    expect(mesh.count).toBe(0);
+    expect(mesh.instanceMatrix.version).toBe(0);
+    expect(alpha.version).toBe(0);
+    sys.update(0.3);
+    sys.update(0.3);
+    expect(mesh.count).toBe(2);
+    expect(mesh.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 32 }]);
+    expect(alpha.updateRanges).toEqual([{ start: 0, count: 2 }]);
+    sys.update(0.3);
+    expect(mesh.count).toBe(3);
+    // Three uploads the entire attribute when there are no ranges.
+    expect(mesh.instanceMatrix.updateRanges).toEqual([]);
+    expect(alpha.updateRanges).toEqual([]);
+    const version = mesh.instanceMatrix.version;
+    const alphaVersion = alpha.version;
+    sys.stop();
+    sys.update(101);
+    expect(mesh.count).toBe(0);
+    expect(mesh.instanceMatrix.version).toBe(version);
+    expect(alpha.version).toBe(alphaVersion);
+    sys.dispose();
+  });
+
   it('treats birthrate as the interval in seconds', () => {
     // birthrate = 0.25s. Under the old 1/birthrate reading this emitted
     // one per 4s instead of one per 0.25s.

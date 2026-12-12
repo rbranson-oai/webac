@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { prepareSurfaceMesh } from '../models/MaterialFactory.js';
+import { markInstanceRows } from '../utils/instanceUpdates.js';
 import type { SceneryInstancer, InstanceEntry } from './SceneryInstancer.js';
 import type { TemplateSubmesh } from './SceneryInstancer.js';
 import {
@@ -64,7 +65,10 @@ export class SceneryInstancePool {
   private lod: DegradeLod | null;
   private landCells: boolean;
   private viewer: THREE.Vector3 | null = null;
-  private lastViewer = new THREE.Vector3(NaN, NaN, NaN);
+  private lastSelection: {
+    bias: number; distance: number; objectDistance2dSq: number; forceLevel: number; disabled: boolean;
+  } | null = null;
+  private readonly changedTargets = new Set<number>();
   /**
    * BUG.scenery-pop-in-order — families with a degrade level whose GfxObj
    * missed (streamed DATs) when its meshes were first needed; re-committed
@@ -105,6 +109,7 @@ export class SceneryInstancePool {
    */
   addBlock(blockKey: number, entries: InstanceEntry[]): void {
     this.removeBlock(blockKey);
+    this.lastSelection = null;
     const touched = new Set<Family>();
     for (const sub of this.instancer.collectSubmeshInstances(entries)) {
       let family = this.families.get(sub.gfxObjId);
@@ -239,22 +244,41 @@ export class SceneryInstancePool {
       this.unresolvedLevels.clear();
       for (const family of retry) if (this.families.get(family.gfxObjId) === family) this.commit(family);
     }
-    if (!this.viewer) this.viewer = new THREE.Vector3();
+    // Static placements depend only on the viewer position and these LOD
+    // inputs. A camera rotation alone changes neither the levels nor the
+    // billboards. Always service streamed arrivals above, even at rest.
+    const moved = !this.viewer?.equals(viewerPos);
+    const { bias, effectiveDegradeDistance: distance, objectDistance2dSq, forceLevel, disabled } = this.lod;
+    const prev = this.lastSelection;
+    if (prev && prev.bias === bias && prev.distance === distance && prev.objectDistance2dSq === objectDistance2dSq
+      && prev.forceLevel === forceLevel && prev.disabled === disabled) {
+      if (!moved) return;
+    } else {
+      this.lastSelection = { bias, distance, objectDistance2dSq, forceLevel, disabled };
+    }
+    this.viewer ??= new THREE.Vector3();
     this.viewer.copy(viewerPos);
-    const moved = !this.lastViewer.equals(viewerPos);
-    this.lastViewer.copy(viewerPos);
+    const changed = this.changedTargets;
     for (const family of this.families.values()) {
       const lod = family.lod;
       if (!lod || family.count === 0) continue;
-      let changed = false;
-      let billboardActive = false;
-      const degrades = lod.chain.degrades;
+      const { degrades, levelIds } = lod.chain;
       for (let i = 0; i < family.count; i++) {
         const level = this.selectLevel(lod, i);
-        if (level !== lod.levels[i]) { lod.levels[i] = level; changed = true; }
-        if (isBillboardMode(degrades[level].degradeMode)) billboardActive = true;
+        if (level !== lod.levels[i]) {
+          changed.add(levelIds[lod.levels[i]]);
+          changed.add(levelIds[level]);
+          lod.levels[i] = level;
+        } else if (moved && isBillboardMode(degrades[level].degradeMode)) {
+          changed.add(levelIds[level]);
+        }
       }
-      if (changed || (billboardActive && moved)) this.commit(family);
+      if (changed.size) {
+        // Rebuild all levels sharing a changed GfxObj together, in level
+        // order. Other meshes keep their rows, bounds and GPU buffers.
+        this.commit(family, moved && !this.unresolvedLevels.has(family) ? changed : undefined);
+        changed.clear();
+      }
     }
   }
 
@@ -423,16 +447,15 @@ export class SceneryInstancePool {
   }
 
   /** Publish the family's master list to its drawn meshes. */
-  private commit(family: Family): void {
+  private commit(family: Family, changed?: ReadonlySet<number>): void {
     const lod = family.lod;
-    const baseMeshes = family.submeshes.filter((s): s is PoolEntry => !!s).map(s => s.mesh);
     if (!lod || !this.viewer) {
       // No chain (or no viewer yet, pre-world): every instance at level 0 —
       // the family's own GfxObj, or (CORE.17.h.g.c.c.c) the chain's level-0
       // GfxObj when degrades[0].gfxobj_id names another one.
-      const targets = lod ? this.levelTargets(family, 0) : baseMeshes;
+      const targets = lod ? this.levelTargets(family, 0) : null;
       for (const mesh of this.allMeshes(family)) {
-        if (targets && targets.includes(mesh)) {
+        if (!lod || targets?.includes(mesh)) {
           (mesh.instanceMatrix.array as Float32Array).set(family.master.subarray(0, family.count * 16));
           this.publish(mesh, family.count);
         } else {
@@ -456,23 +479,23 @@ export class SceneryInstancePool {
     // other parts of the same trees (whose levels are distinct GfxObjs)
     // still drew.
     const filled = new Map<THREE.InstancedMesh, number>();
-    for (const mesh of this.allMeshes(family)) filled.set(mesh, 0);
+    if (!changed) for (const mesh of this.allMeshes(family)) filled.set(mesh, 0);
     for (let level = 0; level < levelCount; level++) {
       const targets = this.levelTargets(family, level);
       if (!targets || targets.length === 0) continue;
+      if (changed && !changed.has(lod.chain.levelIds[level])) continue;
       const billboard = isBillboardMode(degrades[level].degradeMode);
+      // Every submesh of a GfxObj receives the same rows.
+      let n = filled.get(targets[0]) ?? 0;
       for (let i = 0; i < family.count; i++) {
         if (lod.levels[i] !== level) continue;
         const src = i * 16;
         if (billboard) this.orientRow(family.master, src, lod, i, degrades[level].degradeMode, _row);
-        for (const mesh of targets) {
-          const n = filled.get(mesh) ?? 0;
-          const arr = mesh.instanceMatrix.array as Float32Array;
-          if (billboard) arr.set(_row.elements, n * 16);
-          else arr.set(family.master.subarray(src, src + 16), n * 16);
-          filled.set(mesh, n + 1);
-        }
+        const row = billboard ? _row.elements : family.master.subarray(src, src + 16);
+        for (const mesh of targets) mesh.instanceMatrix.array.set(row, n * 16);
+        n++;
       }
+      for (const mesh of targets) filled.set(mesh, n);
     }
     // Meshes no level targets (the base GfxObj when the chain never names
     // it, levels nobody sits at) publish 0 and hide.
@@ -548,7 +571,7 @@ export class SceneryInstancePool {
 
   private publish(mesh: THREE.InstancedMesh, count: number): void {
     mesh.count = count;
-    mesh.instanceMatrix.needsUpdate = true;
+    markInstanceRows(mesh.instanceMatrix, count);
     // three draws instanceCount=0 meshes as an empty (but real) draw call —
     // hide emptied pools instead.
     mesh.visible = this.poolVisible && count > 0;

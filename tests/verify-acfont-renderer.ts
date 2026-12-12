@@ -19,7 +19,7 @@
  * glyph positions/wrapping; the drawImage calls are a thin, un-testable-
  * without-a-native-dep pass-through on top of it.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ACFontRenderer } from '../packages/renderer/src/ui/ACFontRenderer.js';
@@ -153,6 +153,27 @@ describe('ACFontRenderer.wrapText (private, driven directly) — FAITHFUL.513 ha
 
   it('a lone empty string still returns a single (empty) line, never zero lines', () => {
     expect(wrapText('', 1000)).toEqual(['']);
+  });
+
+  it('measures spaces, hard breaks, missing glyphs and oversized words like the painted lines', () => {
+    const r = new ACFontRenderer(makeFont([
+      char(97, { horizontalOffsetBefore: -1, horizontalOffsetAfter: 2 }),
+      char(98, { width: 3 }), char(32, { width: 2 }),
+    ]));
+    const text = '  a  b\n\na?\tb aaaa ';
+    expect((r as unknown as WithWrapText).wrapText(text, 12)).toEqual(['  a ', 'b', '', 'a?\tb', 'aaaa']);
+    expect(r.measureWrappedText(text, 12)).toEqual({ width: 24, height: 5 * r.lineHeight, lines: 5 });
+    expect(r.measureWrappedText(' a  b ', 15)).toEqual({ width: 15, height: r.lineHeight, lines: 1 });
+  });
+
+  it('measures a long row without rescanning prefixes or allocating glyph layouts', () => {
+    const r = new ACFontRenderer(font);
+    const measure = vi.spyOn(r, 'measureText');
+    const layout = vi.spyOn(r, 'layoutText');
+    const text = 'hello world '.repeat(100);
+    expect(r.measureWrappedText(text, 10000).width).toBe(4 * text.length);
+    expect(measure.mock.calls.reduce((n, [s]) => n + s.length, 0)).toBeLessThanOrEqual(text.length + 1);
+    expect(layout).not.toHaveBeenCalled();
   });
 });
 

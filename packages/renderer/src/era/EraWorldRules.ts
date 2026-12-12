@@ -387,25 +387,45 @@ export function chatLineGlyphs(line: Element): number {
   return n;
 }
 
+// Only the tail of an append-only log needs a running total. Keying it by
+// that message lets clearing the log release all its lines immediately.
+const chatTotals = new WeakMap<Element, { first: Element | null; count: number; glyphs: number }>();
+
 /**
  * Trim a chat log to the era's history cap (EraWorldRules.chatHistory). By glyphs (end of retail),
  * whole messages go from the top until no more than `trimTo` glyphs remain, once the log passes
  * `max`; retail beheads at the line break nearest the cut, which keeps whole lines the same way.
+ * Pass the new message when appending one line to an otherwise unchanged log.
  */
-export function trimChatLog(log: Element, cap: EraWorldRules['chatHistory']): void {
+export function trimChatLog(log: Element, cap: EraWorldRules['chatHistory'], appended?: Element): void {
   if (cap.unit === 'lines') {
     if (log.children.length <= cap.max) return;
     while (log.children.length > cap.trimTo) log.removeChild(log.children[0]);
     return;
   }
+  const tail = log.lastElementChild;
+  if (!tail) return;
+  const prev = appended === tail ? tail.previousElementSibling : null;
+  const prior = prev && chatTotals.get(prev);
+  if (prev) chatTotals.delete(prev);
   let total = 0;
-  for (const c of log.children) total += chatLineGlyphs(c);
-  if (total <= cap.max) return;
-  // Keep at least the newest message, however long.
-  while (total > cap.trimTo && log.children.length > 1) {
-    const first = log.children[0];
-    total -= chatLineGlyphs(first);
-    log.removeChild(first);
+  if (prior && prior.count + 1 === log.childElementCount && prior.first === log.firstElementChild) {
+    total = prior.glyphs + chatLineGlyphs(tail);
+  } else {
+    for (const c of log.children) total += chatLineGlyphs(c);
+  }
+  if (total > cap.max) {
+    // Keep at least the newest message, however long.
+    while (total > cap.trimTo && log.children.length > 1) {
+      const first = log.children[0];
+      total -= chatLineGlyphs(first);
+      log.removeChild(first);
+    }
+  }
+  if (appended === tail) {
+    chatTotals.set(tail, { first: log.firstElementChild, count: log.childElementCount, glyphs: total });
+  } else {
+    chatTotals.delete(tail);
   }
 }
 

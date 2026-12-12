@@ -44,6 +44,33 @@ export function rendererContextLost(renderer: Pick<THREE.WebGLRenderer, 'getCont
   }
 }
 
+/** One reusable target and readback pair for an animated UI viewport. */
+export class CreatureViewBuffer {
+  private frame?: {
+    renderer: THREE.WebGLRenderer;
+    target: THREE.WebGLRenderTarget;
+    pixels: Uint8Array;
+    image?: ImageData;
+  };
+
+  prepare(renderer: THREE.WebGLRenderer, w: number, h: number) {
+    const f = this.frame;
+    if (f && f.renderer === renderer && f.target.width === w && f.target.height === h) return f;
+    this.dispose();
+    this.frame = {
+      renderer,
+      target: new THREE.WebGLRenderTarget(w, h, { format: THREE.RGBAFormat }),
+      pixels: new Uint8Array(w * h * 4),
+    };
+    return this.frame;
+  }
+
+  dispose(): void {
+    this.frame?.target.dispose();
+    this.frame = undefined;
+  }
+}
+
 /**
  * Render `scene` from `camera` offscreen at the canvas size and copy it into
  * the canvas (transparent clear). False, and the canvas untouched, while the
@@ -53,29 +80,44 @@ export function rendererContextLost(renderer: Pick<THREE.WebGLRenderer, 'getCont
  */
 export function renderSceneToCanvas(
   renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, canvas: HTMLCanvasElement,
+  buffer?: CreatureViewBuffer,
 ): boolean {
-  if (rendererContextLost(renderer)) return false;
+  if (rendererContextLost(renderer)) {
+    buffer?.dispose();
+    return false;
+  }
   const w = canvas.width, h = canvas.height;
-  const renderTarget = new THREE.WebGLRenderTarget(w, h, { format: THREE.RGBAFormat });
+  const frame = (buffer ?? new CreatureViewBuffer()).prepare(renderer, w, h);
   const prevTarget = renderer.getRenderTarget();
   const prevAlpha = renderer.getClearAlpha();
-  renderer.setClearAlpha(0);
-  renderer.setRenderTarget(renderTarget);
-  renderer.clear();
-  renderer.render(scene, camera);
-  renderer.setRenderTarget(prevTarget);
-  renderer.setClearAlpha(prevAlpha);
-
-  const pixels = new Uint8Array(w * h * 4);
-  renderer.readRenderTargetPixels(renderTarget, 0, 0, w, h, pixels);
-  renderTarget.dispose();
+  try {
+    try {
+      renderer.setClearAlpha(0);
+      renderer.setRenderTarget(frame.target);
+      renderer.clear();
+      renderer.render(scene, camera);
+    } finally {
+      renderer.setRenderTarget(prevTarget);
+      renderer.setClearAlpha(prevAlpha);
+    }
+    if (rendererContextLost(renderer)) {
+      buffer?.dispose();
+      return false;
+    }
+    renderer.readRenderTargetPixels(frame.target, 0, 0, w, h, frame.pixels);
+  } finally {
+    if (!buffer) frame.target.dispose();
+  }
   // Lost during the draw: keep what the canvas showed.
-  if (rendererContextLost(renderer)) return false;
+  if (rendererContextLost(renderer)) {
+    buffer?.dispose();
+    return false;
+  }
   const ctx = canvas.getContext('2d');
   if (!ctx) return false;
-  const imageData = ctx.createImageData(w, h);
+  const imageData = frame.image ??= ctx.createImageData(w, h);
   // VISUAL.paperdoll-doll-dark — the target holds linear colour.
-  copyRenderTargetToImageData(pixels, w, h, imageData.data);
+  copyRenderTargetToImageData(frame.pixels, w, h, imageData.data);
   ctx.putImageData(imageData, 0, 0);
   return true;
 }

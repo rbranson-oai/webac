@@ -99,6 +99,10 @@ export function computeSkillFormula(formula: SkillFormula, attrValue: (id: Attri
 
 export class SkillSystem {
   private skills: Map<number, Skill> = new Map();
+  private recordRevision = 0;
+
+  /** Changes on any record write, including XP that only part-fills a rank. */
+  get revision(): number { return this.recordRevision; }
 
   /**
    * Initialize skills from character creation data.
@@ -218,6 +222,7 @@ export class SkillSystem {
     if (cost > availableXp) return 0;
 
     skill.raises++;
+    this.recordRevision++;
     return cost;
   }
 
@@ -252,6 +257,7 @@ export class SkillSystem {
     const skill = this.skills.get(skillId);
     if (!skill) {
       // Create new entry
+      this.recordRevision++;
       this.skills.set(skillId, {
         id: skillId,
         advancementClass: SkillAdvancementClass.Trained,
@@ -265,6 +271,7 @@ export class SkillSystem {
       return false; // Already trained or specialized
     }
     skill.advancementClass = SkillAdvancementClass.Trained;
+    this.recordRevision++;
     return true;
   }
 
@@ -278,6 +285,7 @@ export class SkillSystem {
       return false;
     }
     skill.advancementClass = SkillAdvancementClass.Specialized;
+    this.recordRevision++;
     return true;
   }
 
@@ -304,6 +312,7 @@ export class SkillSystem {
    * here, leaving every specialized skill 10 points low.
    */
   setSkill(skillId: number, advancementClass: number, raises: number, initLevel: number = 0, experienceSpent?: number): void {
+    this.recordRevision++;
     const existing = this.skills.get(skillId);
     if (existing) {
       existing.advancementClass = advancementClass;

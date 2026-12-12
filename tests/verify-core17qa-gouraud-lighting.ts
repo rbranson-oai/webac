@@ -46,6 +46,7 @@ import {
 } from '../packages/renderer/src/models/RetailLighting.js';
 import { RETAIL_OUTGOING_LINE, detailTexturing } from '../packages/renderer/src/models/DetailTexturing.js';
 import { SAMPLER_BIAS_CACHE_KEY } from '../packages/renderer/src/models/TextureSamplerPrefs.js';
+import { createStubRenderer } from './_harness/stubGl.js';
 
 const TORCH: [number, number, number] = [0xc8 / 255, 0x96 / 255, 0x64 / 255]; // Training Academy torch _RGB ffc89664
 const UP: [number, number, number] = [0, 0, 1];
@@ -148,30 +149,79 @@ describe('CORE.17.q.a — calc_point_light @ 0059c8b0 (static DAT lights burned 
 describe('CORE.17.q.a — the Gouraud shader patch over the real three.js Lambert shaders', () => {
   const vsrc = THREE.ShaderLib.lambert.vertexShader;
   const fsrc = THREE.ShaderLib.lambert.fragmentShader;
-  // three.js WebGLProgram unrollLoopPattern (unchanged r160 → r186) — the vertex loops must match it.
+  // three.js WebGLProgram unrollLoopPattern. Only the sun loop should match.
   const UNROLL = /#pragma unroll_loop_start\s+for\s*\(\s*int\s+i\s*=\s*(\d+)\s*;\s*i\s*<\s*(\d+)\s*;\s*i\s*\+\+\s*\)\s*{([\s\S]+?)}\s+#pragma unroll_loop_end/g;
 
-  it('the vertex stage declares three.js\'s light uniforms by name, sums them after project_vertex, and writes the clamped varying', () => {
+  it('the vertex stage sums the sun and packed point lights after project_vertex and writes the clamped varying', () => {
     const v = patchLambertVertex(vsrc, 'object');
     expect(v).toContain('uniform vec3 ambientLightColor;');
     expect(v).toContain('uniform DirectionalLight directionalLights[ NUM_DIR_LIGHTS ];');
-    expect(v).toContain('uniform PointLight pointLights[ NUM_POINT_LIGHTS ];');
+    expect(v).toContain('uniform vec4 acPointData[ 1 + 2 * NUM_POINT_LIGHTS ];');
     expect(v).toContain(`varying vec3 ${LIGHT_VARYING};`);
     // declared after <common> (saturate), summed after <project_vertex> (mvPosition + transformedNormal)
     expect(v.indexOf('#include <common>')).toBeLessThan(v.indexOf('uniform vec3 ambientLightColor;'));
     expect(v.indexOf('#include <project_vertex>')).toBeLessThan(v.indexOf('vec3 acN = normalize( transformedNormal );'));
     expect(v.indexOf('vec3 acN = normalize( transformedNormal );')).toBeLessThan(v.indexOf('#include <fog_vertex>'));
-    expect(v).toContain('acSum += acPointLight( pointLights[ i ], mvPosition.xyz, acN );');
+    expect(v).toContain('int acCount = int( acPointData[ 0 ].x );');
+    expect(v).toContain('for ( int i = 0; i < acCount; i ++ )');
+    expect(v).toContain('acSum += acPointLight( light, mvPosition.xyz, acN );');
+    expect(v).toContain('acSumBack += acPointLight( light, mvPosition.xyz, - acN );');
     expect(v).toContain(`${LIGHT_VARYING} = clamp( acSum, 0.0, 1.0 );`);
     // the hard cutoff and the D3D 1/d term
     expect(v).toContain('if ( d >= light.distance ) return vec3( 0.0 );');
     expect(v).toContain('return light.color * saturate( dot( n, lv ) / d ) / d;');
-    // both loops in the shape WebGLProgram unrolls (NUM_* replaced by replaceLightNums first)
+    // The point loop stays bounded by the active count, even at fixed program capacity.
     const numbered = v.replace(/NUM_DIR_LIGHTS/g, '1').replace(/NUM_POINT_LIGHTS/g, '3');
     const loops = [...numbered.matchAll(UNROLL)];
-    expect(loops.length).toBe(2);
+    expect(loops.length).toBe(1);
     expect(loops[0][2]).toBe('1');
-    expect(loops[1][2]).toBe('3');
+    expect(loops[0][3]).toContain('directionalLights');
+  });
+
+  it.each(['envcell', 'cellobject'] as const)('%s uploads active view-space lights in order through the real renderer', (kind) => {
+    const { renderer, stub } = createStubRenderer();
+    const gl = stub.gl;
+    // Report the packed vec4 array as active. Three handles the entire
+    // light setup, camera transform, material switches and uniform upload.
+    const param = gl.getProgramParameter.bind(gl);
+    gl.getProgramParameter = (program, key) => key === gl.ACTIVE_UNIFORMS ? 1 : param(program, key);
+    gl.getActiveUniform = () => ({ name: 'acPointData[0]', size: 9, type: 0x8b52 });
+    const uploads: number[][] = [];
+    gl.uniform4fv = (_location, data) => { uploads.push(Array.from(data)); };
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(1, 2, 3);
+    const a = new THREE.PointLight(0xff0000, 2, 5, -2);
+    const b = new THREE.PointLight(0x0000ff, 0.25, 10, 1);
+    a.position.set(2, 4, 6);
+    b.position.set(-2, -4, -6);
+    scene.add(new THREE.PointLight(0, 0), a, new THREE.PointLight(0xffffff, 0), b);
+    for (let i = 0; i < 2; i++) {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(), applyRetailLighting(new THREE.MeshLambertMaterial(), kind));
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+    }
+    renderer.render(scene, camera);
+    expect(uploads).toEqual([[2, 0, 0, 0, 1, 2, 3, 5, 2, 0, 0, -2, -3, -6, -9, 10, 0, 0, 0.25, 1]]);
+    camera.position.set(0, 0, 0);
+    a.intensity = 0;
+    b.position.set(1, 1, 1);
+    renderer.render(scene, camera);
+    expect(uploads[1]).toEqual([1, 0, 0, 0, 1, 1, 1, 10, 0, 0, 0.25, 1]);
+    b.intensity = 0;
+    renderer.render(scene, camera);
+    expect(uploads[2]).toEqual([0, 0, 0, 0]);
+    scene.traverse((obj) => {
+      if (obj instanceof THREE.PointLight) {
+        obj.color.set(0xffffff);
+        obj.intensity = 1;
+      }
+    });
+    renderer.render(scene, camera);
+    expect(uploads[3][0]).toBe(4);
+    expect(uploads[3]).toHaveLength(4 + 8 * 4);
+    expect(stub.log.programsCreated).toBe(1);
+    renderer.dispose();
   });
 
   it('envcell materials carry the calc_point_light branch for tagged static lights; object materials use the hardware term for every light', () => {

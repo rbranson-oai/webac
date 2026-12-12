@@ -105,6 +105,50 @@ const pointLightsSeen = (scene: THREE.Scene) => {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('PERF.indoor-two-pass-cost — the scene graph is walked once per indoor frame', () => {
+  it('toggles the street once across multiple clipped cells and never touches hidden roots', () => {
+    const { scene, door, cell } = shopScene();
+    const left = new THREE.Group(), right = new THREE.Group(), hidden = new THREE.Group();
+    left.userData.envCellId = SHOP + 1;
+    right.userData.envCellId = SHOP + 2;
+    left.add(datLight());
+    hidden.visible = false;
+    hidden.add(datLight());
+    scene.add(left, right, hidden);
+    const track = (obj: THREE.Object3D) => {
+      let visible = obj.visible;
+      const writes: boolean[] = [];
+      Object.defineProperty(obj, 'visible', {
+        configurable: true, get: () => visible, set: (v: boolean) => { visible = v; writes.push(v); },
+      });
+      return writes;
+    };
+    const doorWrites = track(door), hiddenWrites = track(hidden);
+    const lights = pointLightsSeen(scene);
+    const passes: boolean[][] = [];
+    renderIndoorView({
+      autoClear: true, clearDepth() {}, setScissor() {}, setScissorTest() {},
+      getSize: (v) => v.set(320, 200),
+      render() {
+        expect(pointLightsSeen(scene)).toBe(lights);
+        passes.push([door.visible, cell.visible, left.visible, right.visible]);
+      },
+    }, scene, camera(), ctx({
+      cells: new Set([0x105, 0x106, 0x107]), outsidePortals: [ahead],
+      cellClip: new Map([
+        [0x106, { x0: -1, x1: 0, y0: -1, y1: 1 }],
+        [0x107, { x0: 0, x1: 1, y0: -1, y1: 1 }],
+      ]),
+    }));
+    expect(passes).toEqual([
+      [true, false, false, false], [false, true, false, false],
+      [false, false, true, false], [false, false, false, true],
+    ]);
+    expect(doorWrites).toEqual([false, true]);
+    expect(hiddenWrites).toEqual([]);
+    expect([door, cell, left, right].every((o) => o.visible)).toBe(true);
+    expect(pointLightsSeen(scene)).toBe(lights);
+  });
+
   it('an indoor frame updates world matrices on no more nodes than an ordinary frame (was twice)', () => {
     const spy = vi.spyOn(THREE.Object3D.prototype, 'updateMatrixWorld');
     const { renderer } = createStubRenderer();

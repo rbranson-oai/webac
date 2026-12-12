@@ -5,7 +5,7 @@
  * of the many small GPU canvases behind BUG.ui-text-blank-iosurface-exhaustion).
  * The test environment has no 2D canvas, so a recording stub stands in.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ACFontRenderer } from '../packages/renderer/src/ui/ACFontRenderer.ts';
 import { ACFont, type FontCharDesc } from '../packages/dat-parser/src/file-types/ACFont.ts';
 
@@ -55,6 +55,65 @@ beforeEach(() => { (globalThis as { document?: unknown }).document = { createEle
 afterEach(() => { (globalThis as { document?: unknown }).document = saved; });
 
 describe('ACFontRenderer tinted text', () => {
+  it('repaints a returned label without retaining its outline, truncation or typeface', () => {
+    const r = renderer(true);
+    const label = r.renderTextToCanvas('AB', '#fff', 2, '#000');
+    const removeAttribute = vi.fn();
+    Object.assign(label, {
+      tagName: 'CANVAS',
+      getAttributeNames: () => ['width', 'height', 'style', 'data-ac-full-text', 'data-ac-font'],
+      removeAttribute,
+    });
+    const count = created.length;
+    expect(r.renderTextToCanvas('C', '#fff', 1, undefined, label)).toBe(label);
+    expect(created).toHaveLength(count);
+    expect(removeAttribute.mock.calls.flat()).toEqual(['style', 'data-ac-full-text', 'data-ac-font']);
+    const fresh = r.renderTextToCanvas('C', '#fff');
+    expect([label.width, label.height]).toEqual([fresh.width, fresh.height]);
+    expect(fresh).not.toBe(label);
+    const replacement = renderer();
+    expect(replacement.renderTextToCanvas('C', '#fff', 1, undefined, label)).not.toBe(label);
+  });
+
+  it('allocates a new surface if the returned label lost its drawing context', () => {
+    const r = renderer();
+    const label = r.renderTextToCanvas('A');
+    Object.assign(label, { tagName: 'CANVAS', getContext: () => ({ isContextLost: () => true }) });
+    expect(r.renderTextToCanvas('B', undefined, 1, undefined, label)).not.toBe(label);
+    expect(created).toHaveLength(2);
+  });
+
+  it('keeps chat pixels through the last glyph and knows when a wider line will fit another word', () => {
+    const r = renderer();
+    // Each letter is 6px, spaces in this test font have no glyph.
+    const result = r.renderChatBitmap('AB C AB\nC', 16, '#ffff00')!;
+    expect([result.canvas.width, result.canvas.height]).toEqual([12, 48]);
+    expect(result.reflowAt).toBe(18);
+    expect(r.renderChatBitmap('AB C AB\nC', 18, '#ffff00')?.canvas.height).toBe(36);
+    expect(r.renderChatBitmap('AB C', 18, '#ffff00')?.canvas.height).toBe(12);
+    expect(r.renderChatBitmap('ABC', 16, '#ffff00')).toBeNull();
+    expect(r.renderChatBitmap('A\n\nB', 500, '#ffff00')?.reflowAt).toBe(Infinity);
+  });
+
+  it('keeps overhanging pixels and positive trailing advances when reducing a chat bitmap', () => {
+    const f = font(false);
+    f.charDescs[0].horizontalOffsetAfter = -2;
+    f.charDescs[1].horizontalOffsetAfter = 3;
+    const r = new ACFontRenderer(f);
+    r.initSpritesheet(32, 16, new Uint8Array(32 * 16 * 4));
+    expect(r.renderChatBitmap('A', 100, '#fff')?.canvas.width).toBe(6);
+    expect(r.renderChatBitmap('B', 100, '#fff')?.canvas.width).toBe(9);
+    expect(r.renderChatBitmap('A', 5, '#fff')).toBeNull();
+  });
+
+  it('uses one layout for both the canvas dimensions and the outlined text', () => {
+    const r = renderer(true);
+    const layout = vi.spyOn(r, 'layoutText');
+    const c = r.renderTextToCanvas('CAB', '#ff0000', 2, '#000000');
+    expect(c.width).toEqual(40);
+    expect(layout).toHaveBeenCalledTimes(1);
+  });
+
   it('makes exactly one canvas per label once the colour is cached', () => {
     const r = renderer();
     r.renderTextToCanvas('ABC', '#ff0000');

@@ -13,6 +13,8 @@
  *  - no dim: the trade state is the Icon_TradeState overlay alone.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { eraClientRules } from '../packages/renderer/src/era/EraFeatures.js';
+import { eraProfile } from '../packages/renderer/src/era/EraProfiles.js';
 import {
   itemOverlayShortcutNumMedia, ITEM_OVERLAY_SHORTCUT_NUM_BASE, ITEM_OVERLAY_SHORTCUT_NUM_BLANK,
   ITEM_OVERLAY_SHORTCUT_NUM_GHOSTED_BLANK, SHORTCUT_NUM_GHOSTED_BASE,
@@ -331,6 +333,60 @@ describe.skipIf(!domWindow)('RECON.inventory-grid-dat-cells.c — the sell-state
     listForSale([]);
     render();
     expect(panel().querySelectorAll('[data-sell-state]').length).toBe(0);
+  });
+
+  it('patches grid, equipped and side-pack badges without replacing the panel or other overlays', () => {
+    listForSale([]);
+    render();
+    const original = panel();
+    const cell = gridCell(7);
+    const pack = original.querySelector(`[data-pack-wait-cell][data-ac-sel-guid="${PACK}"]`);
+    const worn = original.querySelector('[data-equip-guid="11"]');
+    const bar = document.createElement('div');
+    bar.dataset.structureBar = '1';
+    const dragOverlay = cell.querySelector('[data-ac-drag-accept]');
+    cell.insertBefore(bar, dragOverlay);
+    listForSale([7, PACK, 11]);
+    ui.syncSellStateBadges();
+    expect(panel()).toBe(original);
+    expect(gridCell(7)).toBe(cell);
+    const badge = badgeOf(cell);
+    expect(badge?.nextElementSibling).toBe(bar);
+    expect(bar.nextElementSibling).toBe(dragOverlay);
+    expect(badgeOf(pack)).not.toBeNull();
+    expect(badgeOf(worn)).not.toBeNull();
+    listForSale([9, 7]);
+    ui.syncSellStateBadges();
+    expect(badgeOf(cell)).toBe(badge);
+    expect(badgeOf(gridCell(9))).not.toBeNull();
+    expect(badgeOf(pack)).toBeNull();
+    expect(badgeOf(worn)).toBeNull();
+    listForSale([]);
+    ui.syncSellStateBadges();
+    expect(original.querySelectorAll('[data-sell-state]')).toHaveLength(0);
+    expect(bar.parentElement).toBe(cell);
+  });
+
+  it('updates the 1999 Selling prefix on the right item even if the list has re-sorted', () => {
+    const previous = ui.clientRules;
+    try {
+      ui.clientRules = eraClientRules(eraProfile('ac1999-retail'));
+      listForSale([]);
+      render();
+      const cell = gridCell(7);
+      const original = cell.dataset.acTooltipText;
+      expect(original).toContain('Plain Dagger');
+      ui.inventoryItems.reverse();
+      listForSale([7]);
+      ui.syncSellStateBadges();
+      expect(cell.dataset.acTooltipText).toBe('Selling ' + original);
+      expect(gridCell(9).dataset.acTooltipText).not.toContain('Selling ');
+      listForSale([]);
+      ui.syncSellStateBadges();
+      expect(cell.dataset.acTooltipText).toBe(original);
+    } finally {
+      ui.clientRules = previous;
+    }
   });
 
   it('the badge reads over the waiting ghost 0x10000349 and the shortcut tag 0x1000034a (overlay read order)', () => {

@@ -191,6 +191,27 @@ describe('VividTargetIndicatorView (DOM)', () => {
     expect(view.corners[0].style.backgroundImage).toContain('data:x/255-171-0-255');
   });
 
+  it('retries missing artwork at fixed bounds and follows reused placement objects', () => {
+    document.body.innerHTML = '';
+    let ready = false;
+    const view = new VividTargetIndicatorView(document.body, '1', row => ready ? src(row) : null, toUrl);
+    const white = { r: 1, g: 1, b: 1, a: 1 };
+    const placement = { x: 1, y: 2, w: 40, h: 50 };
+    view.update({ kind: 'onscreen', placement }, white);
+    expect(view.corners[0].style.backgroundImage).toBe('');
+    ready = true;
+    view.update({ kind: 'onscreen', placement }, white);
+    expect(view.corners[0].style.backgroundImage).toContain('data:x/255-255-255-255');
+    view.update({ kind: 'offscreen', image: VtiImage.OffscreenW, x: 1, y: 2 }, white);
+    expect(view.offScreen.style.left).toBe('1px');
+    placement.x = 7;
+    placement.h = 80;
+    view.update({ kind: 'onscreen', placement }, white);
+    expect(view.onScreen.style.left).toBe('7px');
+    expect(view.onScreen.style.height).toBe('80px');
+    expect(view.offScreen.style.display).toBe('none');
+  });
+
   it('switches to the off-screen arrow, then hides both', () => {
     document.body.innerHTML = '';
     rows.length = 0;

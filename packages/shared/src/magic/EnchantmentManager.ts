@@ -162,6 +162,7 @@ export interface EnchantmentRegistryEntry {
  * 142.4999982 in double (→ 142) but 142.5f in float (→ Round() 143).
  */
 const f32 = Math.fround;
+const NO_MODIFIERS: readonly EnchantmentRegistryEntry[] = [];
 
 /** ACE SkillHelper.AttackSkills (ACE.Entity/Enum/Skill.cs:263-288). */
 const ATTACK_SKILLS: ReadonlySet<number> = new Set([
@@ -191,6 +192,19 @@ export class EnchantmentManager {
    */
   private registry: Map<string, EnchantmentRegistryEntry> = new Map();
   private vitaeEntry: EnchantmentRegistryEntry | null = null;
+  // A HUD sync asks for the same six attributes across dozens of skill
+  // formulas. The winning entries depend solely on the wire registry.
+  // Keep the cached arrays private so getTopLayer still returns a fresh list.
+  private readonly modifierLayers = new Map<number, Map<number, EnchantmentRegistryEntry[]>>();
+  private wireRevision = 0;
+
+  /** Includes vitae, which scales skills but lives outside the modifier lists. */
+  get registryRevision(): number { return this.wireRevision; }
+
+  private invalidateModifiers(): void {
+    this.wireRevision++;
+    this.modifierLayers.clear();
+  }
 
   private static isVitaeEntry(e: EnchantmentRegistryEntry): boolean {
     return e.spellId === VITAE_SPELL_ID || (e.statModType & StatModType.Vitae) !== 0;
@@ -200,9 +214,11 @@ export class EnchantmentManager {
   upsertRegistryEntry(e: EnchantmentRegistryEntry): void {
     if (EnchantmentManager.isVitaeEntry(e)) {
       this.vitaeEntry = { ...e };
+      this.wireRevision++;
       return;
     }
     this.registry.set(`${e.spellId}:${e.layer}`, { ...e });
+    this.invalidateModifiers();
   }
 
   /** MagicRemoveEnchantment / MagicDispelEnchantment (spellId + layer). */
@@ -211,9 +227,12 @@ export class EnchantmentManager {
     // (EnchantmentManager.cs:327) — match the slot by spell id alone.
     if (spellId === VITAE_SPELL_ID && this.vitaeEntry) {
       this.vitaeEntry = null;
+      this.wireRevision++;
       return true;
     }
-    return this.registry.delete(`${spellId}:${layer}`);
+    const removed = this.registry.delete(`${spellId}:${layer}`);
+    if (removed) this.invalidateModifiers();
+    return removed;
   }
 
   /** Replace the whole registry (login PlayerDescription). */
@@ -225,6 +244,7 @@ export class EnchantmentManager {
   /** Drop everything (character switch / logout). */
   clearRegistry(): void {
     this.registry.clear();
+    this.invalidateModifiers();
     this.vitaeEntry = null;
   }
 
@@ -235,6 +255,7 @@ export class EnchantmentManager {
    * vitae and item spells").
    */
   purgeRegistry(): void {
+    this.invalidateModifiers();
     for (const [key, e] of this.registry) {
       if ((e.statModType & StatModType.Cooldown) === 0) this.registry.delete(key);
     }
@@ -242,6 +263,7 @@ export class EnchantmentManager {
 
   /** MagicPurgeBadEnchantments — harmful entries only (ACE RemoveAllBadEnchantments). */
   purgeBadRegistry(): void {
+    this.invalidateModifiers();
     for (const [key, e] of this.registry) {
       if ((e.statModType & (StatModType.Beneficial | StatModType.Cooldown)) === 0) this.registry.delete(key);
     }
@@ -306,8 +328,25 @@ export class EnchantmentManager {
     return ak > bk;
   }
 
+  private modifierEntries(type: number, key: number, handleMultiple = false): readonly EnchantmentRegistryEntry[] {
+    if (this.registry.size === 0) return NO_MODIFIERS;
+    // The low bit distinguishes single-key and multiple-stat lookups.
+    const query = type * 2 + Number(handleMultiple);
+    let byKey = this.modifierLayers.get(query);
+    if (!byKey) {
+      byKey = new Map();
+      this.modifierLayers.set(query, byKey);
+    }
+    let entries = byKey.get(key);
+    if (!entries) {
+      entries = this.getTopLayer(type, key, handleMultiple);
+      byKey.set(key, entries);
+    }
+    return entries;
+  }
+
   /** Product of the top-layer multipliers (float, ACE `multiplier *= StatModValue`). */
-  private product(entries: EnchantmentRegistryEntry[]): number {
+  private product(entries: readonly EnchantmentRegistryEntry[]): number {
     let m = 1.0;
     for (const e of entries) m = f32(m * e.statModValue);
     return m;
@@ -316,7 +355,7 @@ export class EnchantmentManager {
   /** ACE GetAttributeMod_Additive (EnchantmentManager.cs:680-689): Σ (int)StatModValue. */
   getAttributeModAdditive(attribute: number): number {
     let mod = 0;
-    for (const e of this.getTopLayer(StatModType.Attribute | StatModType.Additive, attribute, true)) {
+    for (const e of this.modifierEntries(StatModType.Attribute | StatModType.Additive, attribute, true)) {
       mod += Math.trunc(e.statModValue);
     }
     return mod;
@@ -324,13 +363,13 @@ export class EnchantmentManager {
 
   /** ACE GetAttributeMod_Multiplier (EnchantmentManager.cs:694-703). */
   getAttributeModMultiplier(attribute: number): number {
-    return this.product(this.getTopLayer(StatModType.Attribute | StatModType.Multiplicative, attribute, true));
+    return this.product(this.modifierEntries(StatModType.Attribute | StatModType.Multiplicative, attribute, true));
   }
 
   /** ACE GetVitalMod_Additives (EnchantmentManager.cs:708-718) — key = PropertyAttribute2nd (MaxHealth 1 / MaxStamina 3 / MaxMana 5). */
   getVitalModAdditive(vital2nd: number): number {
     let mod = 0;
-    for (const e of this.getTopLayer(StatModType.SecondAtt | StatModType.Additive, vital2nd, true)) {
+    for (const e of this.modifierEntries(StatModType.SecondAtt | StatModType.Additive, vital2nd, true)) {
       mod = f32(mod + e.statModValue);
     }
     return mod;
@@ -338,7 +377,7 @@ export class EnchantmentManager {
 
   /** ACE GetVitalMod_Multiplier (EnchantmentManager.cs:723-733) — e.g. Asheron's Benediction. */
   getVitalModMultiplier(vital2nd: number): number {
-    return this.product(this.getTopLayer(StatModType.SecondAtt | StatModType.Multiplicative, vital2nd, true));
+    return this.product(this.modifierEntries(StatModType.SecondAtt | StatModType.Multiplicative, vital2nd, true));
   }
 
   /**
@@ -350,12 +389,12 @@ export class EnchantmentManager {
    */
   getSkillModAdditive(skill: number): number {
     let mod = 0;
-    for (const e of this.getTopLayer(StatModType.Skill | StatModType.Additive, skill, true)) {
+    for (const e of this.modifierEntries(StatModType.Skill | StatModType.Additive, skill, true)) {
       mod += Math.trunc(e.statModValue);
     }
     const debuff = (flag: number): number => {
       let sum = 0;
-      for (const e of this.getTopLayer(StatModType.Skill | StatModType.Additive | flag, 0)) sum = f32(sum + e.statModValue);
+      for (const e of this.modifierEntries(StatModType.Skill | StatModType.Additive | flag, 0)) sum = f32(sum + e.statModValue);
       return roundHalfToEven(sum);
     };
     if (DEFENSE_SKILLS.has(skill)) mod += debuff(StatModType.DefenseSkills);
@@ -365,7 +404,7 @@ export class EnchantmentManager {
 
   /** ACE GetSkillMod_Multiplier (EnchantmentManager.cs:779-790) — e.g. shroud spells. */
   getSkillModMultiplier(skill: number): number {
-    return this.product(this.getTopLayer(StatModType.Skill | StatModType.Multiplicative, skill, true));
+    return this.product(this.modifierEntries(StatModType.Skill | StatModType.Multiplicative, skill, true));
   }
 
   /**
@@ -375,7 +414,7 @@ export class EnchantmentManager {
    * ManaRate (5) (GetVitalRateKey :607-619).
    */
   getRegenerationMod(rateKey: number): number {
-    return this.product(this.getTopLayer(StatModType.Float | StatModType.SingleStat | StatModType.Multiplicative, rateKey));
+    return this.product(this.modifierEntries(StatModType.Float | StatModType.SingleStat | StatModType.Multiplicative, rateKey));
   }
 
   /** Get all active enchantments. */

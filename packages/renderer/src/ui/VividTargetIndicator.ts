@@ -332,14 +332,13 @@ export function objectBoundingStatus(
 export type ImageUrlFn = (img: RgbaImage) => string | null;
 
 /**
- * Set the inline styles of `el` that differ from what it already declares.
+ * Set one inline style without allocating a map of styles for every frame.
  * The indicator is placed every frame; a selection that has not moved on
  * screen writes nothing. Compared against the element's own declared value
  * (no layout read), so there is no second copy to go stale.
  */
-function setChangedStyles(el: HTMLElement, styles: Partial<Record<'left' | 'top' | 'width' | 'height' | 'display', string>>): void {
-  const style = el.style as unknown as Record<string, string>;
-  for (const [prop, value] of Object.entries(styles)) if (style[prop] !== value) style[prop] = value;
+function setChangedStyle(el: HTMLElement, prop: 'left' | 'top' | 'width' | 'height' | 'display', value: string): void {
+  if (el.style[prop] !== value) el.style[prop] = value;
 }
 
 /**
@@ -391,6 +390,9 @@ export class VividTargetIndicatorView {
 
   /** Apply one frame's decision in `color` (the selection's blip colour). */
   update(frame: VtiFrame, color: Rgba01): void {
+    setChangedStyle(this.onScreen, 'display', frame.kind === 'onscreen' ? 'block' : 'none');
+    setChangedStyle(this.offScreen, 'display', frame.kind === 'offscreen' ? 'block' : 'none');
+    if (frame.kind === 'hidden') return;
     const key = `${color.r},${color.g},${color.b},${color.a}`;
     if (frame.kind === 'onscreen') {
       if (key !== this.colorKey) {
@@ -407,23 +409,21 @@ export class VividTargetIndicatorView {
         this.colorKey = painted && noDatMissSince(missEpoch) ? key : '';
       }
       const p = frame.placement;
-      setChangedStyles(this.onScreen, { left: `${p.x}px`, top: `${p.y}px`, width: `${p.w}px`, height: `${p.h}px`, display: 'block' });
-      setChangedStyles(this.offScreen, { display: 'none' });
+      setChangedStyle(this.onScreen, 'left', `${p.x}px`);
+      setChangedStyle(this.onScreen, 'top', `${p.y}px`);
+      setChangedStyle(this.onScreen, 'width', `${p.w}px`);
+      setChangedStyle(this.onScreen, 'height', `${p.h}px`);
       return;
     }
-    setChangedStyles(this.onScreen, { display: 'none' });
-    if (frame.kind === 'offscreen') {
-      if (frame.image !== this.offImage || key !== this.offColorKey) {
-        const missEpoch = datMissEpoch();
-        const url = this.imageUrl(frame.image, color);
-        this.offScreen.style.backgroundImage = url ? `url(${url})` : '';
-        const painted = url !== null && noDatMissSince(missEpoch);
-        this.offImage = painted ? frame.image : 0;
-        this.offColorKey = painted ? key : '';
-      }
-      setChangedStyles(this.offScreen, { left: `${frame.x}px`, top: `${frame.y}px`, display: 'block' });
-      return;
+    if (frame.image !== this.offImage || key !== this.offColorKey) {
+      const missEpoch = datMissEpoch();
+      const url = this.imageUrl(frame.image, color);
+      this.offScreen.style.backgroundImage = url ? `url(${url})` : '';
+      const painted = url !== null && noDatMissSince(missEpoch);
+      this.offImage = painted ? frame.image : 0;
+      this.offColorKey = painted ? key : '';
     }
-    setChangedStyles(this.offScreen, { display: 'none' });
+    setChangedStyle(this.offScreen, 'left', `${frame.x}px`);
+    setChangedStyle(this.offScreen, 'top', `${frame.y}px`);
   }
 }

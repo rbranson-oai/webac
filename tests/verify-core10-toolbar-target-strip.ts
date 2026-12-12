@@ -195,6 +195,7 @@ describe('CORE.10 — toolbar target strip + Use/Examine (behavioral)', () => {
 
   it('selecting a creature shows glow + name; the heart meter waits for the health reply, then fills', () => {
     setTarget('creature', 0, 0x8000_0201);
+    const label = ui.targetNameHost.firstElementChild;
     expect(ui.targetGlow.style.display).toBe('block');
     expect(ui.targetGlow.style.backgroundImage).toContain(texUrl(TEX_GLOW_SELECTED));
     // HandleSelectionChanged @ 004bf380 never shows the meter.
@@ -204,6 +205,10 @@ describe('CORE.10 — toolbar target strip + Use/Examine (behavioral)', () => {
     expect(ui.targetMeter.style.backgroundImage).toContain(texUrl(TEX_METER_BG));
     expect(ui.targetMeterClip.style.width).toBe('70px'); // 0.5 × 140
     expect(ui.targetNameHost.textContent).toBe('Test Target');
+    expect(ui.targetNameHost.firstElementChild).toBe(label);
+    healthReply(0.75);
+    expect(ui.targetMeterClip.style.width).toBe('105px');
+    expect(ui.targetNameHost.firstElementChild).toBe(label);
     // A selection change hides it again until the next reply.
     setTarget('creature', 0, 0x8000_0202);
     expect(ui.targetMeter.style.display).toBe('none');

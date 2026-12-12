@@ -736,9 +736,9 @@ export class LauncherScreen {
     return u;
   }
 
-  private refresh(): void {
-    this.renderHeader();
-    this.renderList();
+  private refresh(previousSelection?: World | null): void {
+    if (previousSelection === undefined) this.renderHeader();
+    this.renderList(previousSelection);
     this.renderDetails();
     if (this.loginEl) this.loginEl.style.opacity = this.selected && worldEnterBlock(this.selected) ? '0.45' : '1';
   }
@@ -752,19 +752,23 @@ export class LauncherScreen {
     h.appendChild(this.kit.text(text, LAUNCHER_TEXT.label));
   }
 
-  private renderList(): void {
+  private renderList(previousSelection?: World | null): void {
     const list = this.listEl;
     if (!list) return;
     const keep = list.scrollTop;
     // A row had focus (clicked, or arrowed to): the rebuilt selected row keeps it.
     const hadFocus = list.contains(document.activeElement);
-    list.replaceChildren();
+    // Directory, favourite and texture changes still rebuild the list. A
+    // selection only changes two rows (and a custom era may have resolved).
+    const patch = previousSelection !== undefined && list.childElementCount === this.worlds.length;
+    if (!patch) list.replaceChildren();
     const rowDesc = this.kit.desc(LAUNCHER_TEXT.body);
     const rowH = LAUNCHER_GEOMETRY.rowHeight;
     const ordered = this.orderedWorlds;
     const favCount = ordered.filter((w) => this.isFavorite(w)).length;
     ordered.forEach((w, i) => {
       const selected = w === this.selected;
+      if (patch && !selected && w !== previousSelection && w.kind !== 'custom') return;
       const fav = i < favCount;
       const row = document.createElement('div');
       row.className = 'launcher-world-row';
@@ -854,14 +858,15 @@ export class LauncherScreen {
       }
       row.addEventListener('click', () => this.select(w));
       // Retail's character list enters on a double-click; a world row does the same.
-      // select() re-renders the list, so the second click lands on a new row: read the pair
+      // select() replaces the selected row, so the second click lands on a new row: read the pair
       // from the click count on the same world (BUG.vendor-dblclick-buy-dropped).
       sharedDoubleClick().bind(row, () => `world:${worldKeyOf(w)}`, () => { this.select(w); this.attemptEnter(); });
       row.addEventListener('keydown', (e) => {
         const k = (e as KeyboardEvent).key;
         if (k === 'Enter') { e.preventDefault(); this.select(w); this.attemptEnter(); } else if (k === ' ') { e.preventDefault(); this.select(w); }
       });
-      list.appendChild(row);
+      if (patch) list.replaceChild(row, list.children[i]);
+      else list.appendChild(row);
     });
     if (this.worlds.length === 0 && !this.loadError && this.mode === null) {
       const loading = this.kit.text('Loading worlds…', LAUNCHER_TEXT.body, { color: this.dim });
@@ -1044,8 +1049,9 @@ export class LauncherScreen {
 
   select(w: World): void {
     if (this.selected === w) return;
+    const previous = this.selected;
     this.selected = w;
-    this.refresh();
+    this.refresh(previous);
   }
 
   /** ENTER / double-click / Enter: connect, or explain why not. */

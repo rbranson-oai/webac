@@ -461,9 +461,15 @@ describe('LauncherScreen (behavioral, fake kit)', () => {
       target.dispatchEvent(ev);
       return ev.defaultPrevented as boolean;
     };
+    const untouched = s.row('Funky');
+    const header = s.mount.querySelector('.launcher-list-header')!.firstChild;
     s.row('Coldeve').focus();
     expect(key('ArrowDown')).toBe(true);
     expect(s.screen.selectedWorld.name).toBe('Conquest');
+    expect(s.row('Funky')).toBe(untouched);
+    expect(s.mount.querySelector('.launcher-list-header')!.firstChild).toBe(header);
+    expect(s.row('Coldeve').getAttribute('aria-selected')).toBe('false');
+    expect(s.row('Conquest').getAttribute('aria-selected')).toBe('true');
     // The rebuilt row for the new selection holds focus, so the next key lands too.
     expect(domWindow.document.activeElement).toBe(s.row('Conquest'));
     key('ArrowDown');

@@ -158,12 +158,33 @@ const LINEAR_TO_SRGB_BYTE: Uint8Array = (() => {
   return lut;
 })();
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 /**
  * Copy a `readRenderTargetPixels` buffer (bottom-up rows, linear RGB) into
  * top-down canvas ImageData, encoding RGB to sRGB as the on-screen
  * framebuffer would. Alpha is coverage and passes through unchanged.
  */
 export function copyRenderTargetToImageData(pixels: Uint8Array, width: number, height: number, out: Uint8ClampedArray): void {
+  // Read and write one whole RGBA pixel at a time. Most of a portrait is
+  // cleared to transparent black, which needs no colour conversion.
+  if (LITTLE_ENDIAN && (pixels.byteOffset | out.byteOffset) % 4 === 0) {
+    const src = new Uint32Array(pixels.buffer, pixels.byteOffset, width * height);
+    const dst = new Uint32Array(out.buffer, out.byteOffset, width * height);
+    let j = 0;
+    for (let y = height - 1; y >= 0; y--) {
+      const end = (y + 1) * width;
+      for (let i = y * width; i < end; i++) {
+        const p = src[i];
+        dst[j++] = p === 0 ? 0 : (p & 0xff000000)
+          | (LINEAR_TO_SRGB_BYTE[(p >>> 16) & 255] << 16)
+          | (LINEAR_TO_SRGB_BYTE[(p >>> 8) & 255] << 8)
+          | LINEAR_TO_SRGB_BYTE[p & 255];
+      }
+    }
+    return;
+  }
+  // Unaligned views and big-endian hosts use the same lookup byte by byte.
   const row = width * 4;
   for (let y = 0; y < height; y++) {
     const src = (height - 1 - y) * row;

@@ -1839,7 +1839,7 @@ export class LayoutRenderer {
       // meter's "FPS: …\nDEG: …"); a newline-free text stays one canvas line.
       const canvas = text.includes('\n')
         ? fontRenderer.renderWrappedTextToCanvas(text, Math.max(1, ...text.split('\n').map((l) => fontRenderer.measureText(l))), color, 1, outlineColor)
-        : fontRenderer.renderTextToCanvas(text, color, 1, outlineColor);
+        : fontRenderer.renderTextToCanvas(text, color, 1, outlineColor, own.length === 1 ? own[0].firstElementChild : null);
       if (text !== fullText) canvas.dataset.acFullText = fullText;
       canvas.dataset.acFont = drawnFont.toString(16);
       canvas.style.imageRendering = 'pixelated';

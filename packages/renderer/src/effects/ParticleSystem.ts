@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { markInstanceRows } from '../utils/instanceUpdates.js';
 import {
   EmitterType,
   ParticleType,
@@ -1247,14 +1248,15 @@ export class ParticleSystem {
 
     for (let di = 0; di < this.draws.length; di++) {
       const d = this.draws[di];
-      d.mesh.count = counts[di];
-      d.mesh.instanceMatrix.needsUpdate = true;
-      d.alpha.needsUpdate = true;
+      const count = counts[di];
+      d.mesh.count = count;
+      markInstanceRows(d.mesh.instanceMatrix, count);
+      markInstanceRows(d.alpha, count);
       // The cull sphere: the instance origins' box, grown by the farthest any
       // instance's geometry reaches at its scale (any orientation), plus the
       // float32 rounding of the stored matrices.
       const sphere = d.mesh.cullSphere;
-      if (counts[di] === 0) { sphere.radius = -1; continue; }
+      if (count === 0) { sphere.radius = -1; continue; }
       const b = di * 7;
       const hx = (bounds[b + 3] - bounds[b]) / 2, hy = (bounds[b + 4] - bounds[b + 1]) / 2, hz = (bounds[b + 5] - bounds[b + 2]) / 2;
       sphere.center.set(bounds[b] + hx, bounds[b + 1] + hy, bounds[b + 2] + hz);

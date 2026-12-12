@@ -543,14 +543,54 @@ export const GLSL_POINT_GUARD = `#if ( NUM_POINT_LIGHTS > 0 ) && ${GLSL_IN_CELL}
 
 const glslFloat = (v: number): string => (Number.isInteger(v) ? `${v}.0` : `${v}`);
 
+interface ViewPointLight {
+  position: THREE.Vector3;
+  color: THREE.Color;
+  distance: number;
+  decay: number;
+}
+
+// WebGLUniforms consumes the typed array synchronously. Share scratch space
+// across materials and reuse a view for each active count.
+let pointData = new Float32Array(4);
+const pointViews: Float32Array[] = [];
+
 /**
- * Vertex-stage declarations: the light uniforms under three.js's own names
- * and member layout (WebGLLights uploads by name — `ambientLightColor`,
- * `directionalLights[i].direction/color`, `pointLights[i].position/color/
- * distance/decay`, all in VIEW space), the ambient scale and the varying.
- * `NUM_DIR_LIGHTS` / `NUM_POINT_LIGHTS` are replaced by WebGLProgram in both
- * stages (replaceLightNums), and `#pragma unroll_loop` is expanded there too.
+ * DatLightBudget and IndoorView keep the program key stable with black
+ * padding lights. Keep that capacity, but don't evaluate the padding at
+ * every vertex. Three wires pointLights.value to the current pass's view-
+ * space lights after onBeforeCompile and sets needsUpdate on program/camera
+ * changes. Read them at upload time, in their original accumulation order.
+ * A single vec4 array carries the count and two vectors per active light.
  */
+class CellPointLights {
+  constructor(private readonly source: THREE.IUniform<ViewPointLight[]> & { needsUpdate?: boolean }) {}
+
+  get needsUpdate(): boolean { return this.source.needsUpdate !== false; }
+
+  get value(): Float32Array {
+    const lights = this.source.value;
+    const capacity = 4 + 8 * lights.length;
+    if (pointData.length < capacity) {
+      pointData = new Float32Array(capacity);
+      pointViews.length = 0;
+    }
+    let n = 0;
+    for (const light of lights) {
+      const c = light.color;
+      if (c.r === 0 && c.g === 0 && c.b === 0) continue;
+      const offset = 4 + 8 * n++;
+      light.position.toArray(pointData, offset);
+      pointData[offset + 3] = light.distance;
+      c.toArray(pointData, offset + 4);
+      pointData[offset + 7] = light.decay;
+    }
+    pointData[0] = n;
+    return pointViews[n] ??= pointData.subarray(0, 4 + 8 * n);
+  }
+}
+
+/** WebGLProgram substitutes the light counts. Only the small sun loop is unrolled. */
 const GLSL_VERTEX_PARS = `uniform float acAmbientScale;
 varying vec3 ${LIGHT_VARYING};
 #if ${GLSL_BACK_LIGHT}
@@ -578,7 +618,7 @@ uniform vec3 ambientLightColor;
 		float distance;
 		float decay;
 	};
-	uniform PointLight pointLights[ NUM_POINT_LIGHTS ];
+	uniform vec4 acPointData[ 1 + 2 * NUM_POINT_LIGHTS ];
 	#ifdef ${CELLOBJECT_DEFINE}
 	// Render::minimize_object_lighting @ 0054d480: a point light reaches a part only when
 	// |light − centre|² − ( falloff + radius )² < F_EPSILON, centre/radius = the part's
@@ -657,19 +697,21 @@ const GLSL_VERTEX_SUM = `
 		acPartC = modelViewMatrix * acPartC;
 		float acPartR = ${PART_SPHERE_UNIFORM}.w < 0.0 ? -1.0 : ${PART_SPHERE_UNIFORM}.w * acPartScale;
 		#endif
-		#pragma unroll_loop_start
-		for ( int i = 0; i < NUM_POINT_LIGHTS; i ++ ) {
+		int acCount = int( acPointData[ 0 ].x );
+		for ( int i = 0; i < acCount; i ++ ) {
+			vec4 posRange = acPointData[ 1 + 2 * i ];
+			vec4 colorDecay = acPointData[ 2 + 2 * i ];
+			PointLight light = PointLight( posRange.xyz, colorDecay.xyz, posRange.w, colorDecay.w );
 			#ifdef ${CELLOBJECT_DEFINE}
-			if ( acPartLit( pointLights[ i ], acPartC.xyz, acPartR ) )
+			if ( acPartLit( light, acPartC.xyz, acPartR ) )
 			#endif
 			{
-				acSum += acPointLight( pointLights[ i ], mvPosition.xyz, acN );
+				acSum += acPointLight( light, mvPosition.xyz, acN );
 				#ifdef AC_BACK_LIGHT
-				acSumBack += acPointLight( pointLights[ i ], mvPosition.xyz, - acN );
+				acSumBack += acPointLight( light, mvPosition.xyz, - acN );
 				#endif
 			}
 		}
-		#pragma unroll_loop_end
 	#endif
 	${LIGHT_VARYING} = clamp( acSum, 0.0, 1.0 );
 	#ifdef AC_BACK_LIGHT
@@ -803,6 +845,7 @@ export function applyRetailLighting<T extends THREE.Material>(material: T, kind:
   const points = pointLightRule.value;
   material.onBeforeCompile = (shader) => {
     shader.uniforms.acAmbientScale = scale;
+    if (isCellLightingKind(kind)) shader.uniforms.acPointData = new CellPointLights(shader.uniforms.pointLights);
     if (partSphere) shader.uniforms[PART_SPHERE_UNIFORM] = partSphere;
     if (skyDiffuse) shader.uniforms[SKY_DIFFUSE_UNIFORM] = skyDiffuse;
     shader.uniforms[MIP_BIAS_UNIFORM] = mipBiasUniform;

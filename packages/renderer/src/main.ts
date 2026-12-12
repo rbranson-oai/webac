@@ -7024,7 +7024,7 @@ async function main() {
   function updateVividTargetIndicator(): void {
     const guid = gameStarted ? selectedObjectId() : 0;
     const obj = guid && gameUI.optionsSettings.vividTargetingIndicator ? serverObjectManager?.getObject(guid) : undefined;
-    const owned = !!obj && (!!playerState.inventory.getItem(guid) || playerState.equipment.getAll().some((e) => e.id === guid));
+    const owned = !!obj && (!!playerState.inventory.getItem(guid) || playerState.equipment.isEquipped(guid));
     // BUG.contained-item-target-arrows — SetSelected's IN_CONTAINER filter. A
     // contained item can still have a record and a hidden mesh at a stale
     // place (a monster's weapon left in its corpse, a create that came before
@@ -9617,7 +9617,7 @@ async function main() {
     };
     /** Everything derived from the buffed stats EXCEPT the panel data sync. */
     const refreshDerivedStats = (): void => {
-      gameUI.refreshCharPanel();
+      gameUI.refreshCharPanel('values');
       // After any sync: syncFromPlayerState resets burdenCurrent, setBurden restores it.
       refreshEncumbranceCapacity();
       updateRunRate();
@@ -12007,7 +12007,7 @@ async function main() {
         // only inside syncFromPlayerState.
         if (data.key === PropertyInt.TotalSkillCredits || data.key === PropertyInt.AvailableSkillCredits) {
           gameUI.syncFromPlayerState(playerState, xpTable?.characterLevelXpList);
-          gameUI.refreshCharPanel();
+          gameUI.refreshCharPanel('values');
         }
         if (data.key === PropertyInt.HeritageGroup) playerState.heritage = val;
         if (data.key === PropertyInt.Gender) playerState.gender = val;
@@ -12159,7 +12159,7 @@ async function main() {
         if (data.key === PropertyInt64.TotalExperience || data.key === PropertyInt64.AvailableExperience
           || data.key === PropertyInt64.AvailableLuminance || data.key === PropertyInt64.MaximumLuminance) {
           gameUI.syncFromPlayerState(playerState, xpTable?.characterLevelXpList);
-          gameUI.refreshCharPanel();
+          gameUI.refreshCharPanel('values');
         }
       },
       onPrivateUpdatePropertyString: (data: PropertyUpdateData) => {
@@ -12593,7 +12593,7 @@ async function main() {
         // (Player_Skills.cs:56), not a local one.
         // Re-sync character panel from updated playerState
         gameUI.syncFromPlayerState(playerState, xpTable?.characterLevelXpList);
-        gameUI.refreshCharPanel();
+        gameUI.refreshCharPanel('values');
         // FAITHFUL.232 — Run skill drives movement speed (FAITHFUL.228).
         // When the server updates Run skill (training, spec, debuff,
         // augmentation), recompute runRate immediately. Pre-fix the
@@ -21007,30 +21007,30 @@ async function main() {
       const settings = store && store.get('Nametags.Enabled') === true ? readNametagSettings((n) => store.get(n)) : null;
       nametagsOn = !!settings && !!serverObjectManager && !gameUI.worldHiddenByPortalSpace && !teleportBusy.value;
       if (!nametagsOn || !settings || !serverObjectManager) { nametags.clear(); if (!settings) nametagAssess.clear(); return; }
-      const sources: NametagSource[] = [];
+      const sources = new Map<number, NametagSource>();
       for (const o of serverObjectManager.getAllObjects().values()) {
         if (!o.mesh?.visible || o.wielderId) continue;
         const base = nametagBaseType(o.itemType, o.objectDescFlags, o.petOwner);
         if (!base) continue;
         const p = o.mesh.getWorldPosition(nametagTmp);
-        sources.push({ guid: o.guid, name: o.name, base, x: p.x, y: p.y, z: p.z, height: nametagObjectHeight(o.collisionHeight, nametagMeshHeight(o.guid, o.mesh)), appraisal: nametagAppraisal(agentAppraisals.get(o.guid >>> 0)) });
+        sources.set(o.guid, { guid: o.guid, name: o.name, base, x: p.x, y: p.y, z: p.z, height: nametagObjectHeight(o.collisionHeight, nametagMeshHeight(o.guid, o.mesh)), appraisal: nametagAppraisal(agentAppraisals.get(o.guid >>> 0)) });
       }
       // Distances in the same (world) frame as the tags: from your own mesh where there is one.
       const selfMesh = serverObjectManager.getObject(aceCharGuid ?? myPlayerGuid ?? 0)?.mesh;
       const sp = selfMesh?.getWorldPosition(new THREE.Vector3());
       const me = sp ? { x: sp.x, y: sp.y, z: sp.z } : { x: playerWorldX, y: playerFeetY, z: playerWorldZ };
-      const chosen = chooseNametags(sources, settings, me, aceCharGuid ?? myPlayerGuid ?? 0, nametagAllegiance(gameUI['allegianceInfo']));
+      const chosen = chooseNametags(sources.values(), settings, me, aceCharGuid ?? myPlayerGuid ?? 0, nametagAllegiance(gameUI['allegianceInfo']));
       // UB's Assessor: what lacks a level or a destination is appraised quietly (no Examine window), paced per object.
       for (const e of chosen) {
-        const src = sources.find((s) => s.guid === e.guid)!;
+        const src = sources.get(e.guid)!;
         if (!nametagNeedsAssess(src.base, src.appraisal, agentAppraisals.has(e.guid >>> 0))) continue;
         if (!backgroundAppraisalAllowed(e.guid)) continue;
         if (!nametagAssess.want(e.guid, e.dist, now)) continue;
         queueBackgroundAppraisal(e.guid, e.dist);
       }
       nametags.setTags(chosen);
-      nametags.follow(nametagPos); // new tags go to their objects now, not a frame at the origin
     }
+    // Place both new and existing tags once before the current draw.
     if (nametagsOn) nametags.follow(nametagPos);
   }
 

@@ -57,6 +57,34 @@ describe('chat log cap: end of retail counts glyphs (10000 → 7500)', () => {
     expect(log.children.length).toBe(1);
   });
 
+  it('does not reread retained messages on every single-line append', () => {
+    H.ui.addSystemMessage('old');
+    const first = log.firstElementChild as HTMLElement;
+    const data = first.dataset;
+    let reads = 0;
+    Object.defineProperty(first, 'dataset', { configurable: true, get: () => { reads++; return data; } });
+    for (let i = 0; i < 40; i++) H.ui.addSystemMessage('new');
+    expect(reads).toBe(0);
+    expect(log.children.length).toBe(41);
+  });
+
+  it('matches a full recount across clears, front removals, bulk inserts and oversize messages', () => {
+    const other = H.win.document.createElement('div');
+    const cap = { unit: 'glyphs', max: 64, trimTo: 39 } as const;
+    for (let i = 0; i < 160; i++) {
+      for (const target of [log, other]) {
+        if (i % 37 === 0) target.replaceChildren();
+        if (i % 17 === 5) target.firstElementChild?.remove();
+        if (i % 19 === 3) target.appendChild(H.win.document.createElement('div'));
+        const line = H.win.document.createElement('div');
+        line.textContent = 'a'.repeat(i % 31 === 7 ? 75 : (i * 7) % 14);
+        target.appendChild(line);
+        trimChatLog(target, cap, target === log ? line : undefined);
+      }
+      expect(log.innerHTML).toBe(other.innerHTML);
+    }
+  });
+
   it('addSystemMessage still scrolls to the bottom when the reader was at the bottom (FAITHFUL.351 sticky-bottom)', () => {
     let scrollTop = 0;
     Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 100 });

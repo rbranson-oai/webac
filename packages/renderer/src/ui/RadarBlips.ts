@@ -418,8 +418,9 @@ export function blipBrightness(dz: number): number {
  * likewise; alpha untouched). Applied to a '#rrggbb' CSS color.
  */
 export function scaleBlipColor(hex: string, brightness: number): string {
+  if (brightness >= 1) return hex;
   const m = /^#([0-9a-f]{6})$/i.exec(hex);
-  if (!m || brightness >= 1) return hex;
+  if (!m) return hex;
   const v = parseInt(m[1], 16);
   const ch = (shift: number) => Math.round(((v >> shift) & 0xff) * brightness).toString(16).padStart(2, '0');
   return `#${ch(16)}${ch(8)}${ch(0)}`;
@@ -493,14 +494,101 @@ export function blipScreenPosition(
   range: number, radius: number, cx: number, cy: number,
 ): { x: number; y: number } | null {
   const heading = headingDegrees * Math.PI / 180;
-  const cosH = Math.cos(-heading);
-  const sinH = Math.sin(-heading);
+  return projectBlip(dx, dz, Math.cos(-heading), Math.sin(-heading), range, radius, cx, cy);
+}
+
+/** All dots on the disc use the same heading. Preserve the division before
+ * multiplication here: changing that order can move a blip by a pixel. */
+export function projectBlip(
+  dx: number, dz: number, cosH: number, sinH: number,
+  range: number, radius: number, cx: number, cy: number,
+): { x: number; y: number } | null {
   const rx = dx * cosH - dz * sinH;
   const rz = dx * sinH + dz * cosH;
   const x = Math.trunc(cx + (rx / range) * radius);
   const y = Math.trunc(cy + (rz / range) * radius);
   if (x < cx - radius || x > cx + radius || y < cy - radius || y > cy + radius) return null;
   return { x, y };
+}
+
+/** The hit list is also a snapshot of the ordered pixels on the disc.
+ * RadarDotFeed reuses and mutates its records, so keep only scalar values. */
+export interface RadarHit {
+  x: number; y: number; guid: number; name: string;
+  color: string; brightness: number; shape: RadarBlipShape; selected: boolean;
+}
+
+// Translate the same pixel masks instead of building arrays per object per frame.
+const shapeOffsets = Array.from({ length: RadarBlipShape.ThreatAllegiance + 1 }, (_, shape) => blipPixels(shape, 0, 0));
+const selectionOffsets = selectedPixels(0, 0);
+const markerOffsets = playerMarkerPixels(0, 0);
+
+// On a busy disc a single moving target used to trigger hundreds of
+// individual canvas calls. Rasterize the same opaque pixels in draw order
+// into one reusable transparent bitmap. The context belongs to this disc.
+const discBuffers = new WeakMap<CanvasRenderingContext2D, { image: ImageData; pixels: Uint32Array }>();
+const discColors = new Map<string, { full: number; dim: number }>();
+function rgbaWord(hex: string): number {
+  const rgb = parseInt(hex.slice(1), 16);
+  // Form the word in native byte order, matching the image's RGBA bytes.
+  return new Uint32Array(Uint8Array.of(rgb >> 16, rgb >> 8, rgb, 255).buffer)[0];
+}
+const markerColor = rgbaWord(RADAR_PLAYER_MARKER_CSS);
+
+function paintDiscBitmap(ctx: CanvasRenderingContext2D, size: number, cx: number, cy: number, hits: readonly RadarHit[]): boolean {
+  if (!Number.isInteger(cx) || !Number.isInteger(cy) || cx < 2 || cy < 2 || cx >= size - 2 || cy >= size - 2) return false;
+  let buffer = discBuffers.get(ctx);
+  if (!buffer || buffer.image.width !== size) {
+    const image = ctx.createImageData(size, size);
+    buffer = { image, pixels: new Uint32Array(image.data.buffer, image.data.byteOffset, size * size) };
+    discBuffers.set(ctx, buffer);
+  }
+  const { image, pixels } = buffer;
+  pixels.fill(0);
+  const paint = (mask: readonly BlipPixel[], x: number, y: number, color: number) => {
+    const origin = y * size + x;
+    for (const [dx, dy] of mask) pixels[origin + dy * size + dx] = color;
+  };
+  for (const h of hits) {
+    // Nonstandard colours and clipped masks need the canvas's own blending
+    // and clipping. Retail dots and even the selection box fit the 120px disc.
+    if (!Number.isInteger(h.x) || !Number.isInteger(h.y)
+      || h.x < 3 || h.y < 3 || h.x >= size - 3 || h.y >= size - 3
+      || (h.brightness !== 1 && h.brightness !== RADAR_BLIP_DIM_FACTOR)) return false;
+    let ink = discColors.get(h.color);
+    if (!ink) {
+      if (!/^#[0-9a-f]{6}$/i.test(h.color)) return false;
+      ink = { full: rgbaWord(h.color), dim: rgbaWord(scaleBlipColor(h.color, RADAR_BLIP_DIM_FACTOR)) };
+      if (discColors.size >= 32) discColors.clear(); // retail palette has ten colours
+      discColors.set(h.color, ink);
+    }
+    const color = h.brightness === 1 ? ink.full : ink.dim;
+    paint(shapeOffsets[h.shape] ?? shapeOffsets[RadarBlipShape.Undef], h.x, h.y, color);
+    if (h.selected) paint(selectionOffsets, h.x, h.y, color);
+  }
+  paint(markerOffsets, cx, cy, markerColor);
+  ctx.putImageData(image, 0, 0);
+  return true;
+}
+
+export function paintRadarDisc(
+  ctx: CanvasRenderingContext2D, size: number, cx: number, cy: number, hits: readonly RadarHit[],
+): void {
+  // A few fillRects are cheaper than transferring the whole canvas on a sparse disc.
+  if (hits.length >= 6 && typeof ctx.createImageData === 'function' && typeof ctx.putImageData === 'function'
+    && paintDiscBitmap(ctx, size, cx, cy, hits)) return;
+  ctx.clearRect(0, 0, size, size);
+  const paint = (pixels: readonly BlipPixel[], x: number, y: number) => {
+    for (const [dx, dy] of pixels) ctx.fillRect(x + dx, y + dy, 1, 1);
+  };
+  for (const h of hits) {
+    ctx.fillStyle = scaleBlipColor(h.color, h.brightness);
+    paint(shapeOffsets[h.shape] ?? shapeOffsets[RadarBlipShape.Undef], h.x, h.y);
+    if (h.selected) paint(selectionOffsets, h.x, h.y);
+  }
+  // DrawChildren puts the nine-pixel player marker on top of all other blips.
+  ctx.fillStyle = RADAR_PLAYER_MARKER_CSS;
+  paint(markerOffsets, cx, cy);
 }
 
 /**

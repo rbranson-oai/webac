@@ -593,10 +593,12 @@ export function renderIndoorView(
   const ctx = floodedContext(viewCtx, camera);
   const kids = scene.children;
   const n = kids.length;
-  const shown = shownScratch;
-  const pass = passScratch;
-  shown.length = n;
-  pass.length = n;
+  // Only visible roots belonging to a single pass need toggling. Store indices
+  // so the scratch lists don't keep unloaded objects alive between frames.
+  const outside = outsideScratch;
+  const inside = insideScratch;
+  outside.length = 0;
+  for (const list of inside) list.length = 0;
   // Cell pass groups: 0 is the full view; each other is one scissor rectangle (pixels).
   const groups = groupScratch;
   groups.length = 1;
@@ -615,29 +617,26 @@ export function renderIndoorView(
     return isViewerCell(cell, ctx) ? groupOf(cell) : PASS_OUTSIDE;
   };
   const lightsIn = lightsScratch;
+  lightsIn.fill(0);
   let outsideLights = 0;
   const walk = !ctx.forEachPointLight;
   for (let i = 0; i < n; i++) {
-    shown[i] = kids[i].visible;
-    pass[i] = shown[i] ? passOf(kids[i]) : PASS_OUTSIDE;
-  }
-  lightsIn.length = groups.length;
-  lightsIn.fill(0);
-  for (let i = 0; i < n; i++) {
-    if (!walk || !shown[i] || pass[i] === PASS_BOTH) continue;
+    if (!kids[i].visible) continue;
+    const p = passOf(kids[i]);
+    if (p === PASS_BOTH) continue;
+    (p >= 0 ? inside[p] : outside).push(i);
+    if (!walk) continue;
     const lights = countPointLights(kids[i], camera.layers);
-    if (pass[i] >= 0) lightsIn[pass[i]] += lights; else outsideLights += lights;
+    if (p >= 0) lightsIn[p] += lights; else outsideLights += lights;
   }
   if (ctx.forEachPointLight) {
     ctx.forEachPointLight((light) => {
       const top = drawnTopLevel(light, scene, camera.layers);
       if (!top) return;
       const p = passOf(top);
-      if (p >= 0) lightsIn[p] = (lightsIn[p] ?? 0) + 1; else if (p === PASS_OUTSIDE) outsideLights++;
+      if (p >= 0) lightsIn[p]++; else if (p === PASS_OUTSIDE) outsideLights++;
     });
   }
-  // A light under a cell first met here may have opened a group with no top-level child yet: it still draws.
-  for (let g = lightsIn.length; g < groups.length; g++) lightsIn[g] = 0;
   let insideLights = 0;
   for (let g = 0; g < groups.length; g++) insideLights += lightsIn[g];
   // Every pass shows pads for what it hides, so each sees the ordinary frame's point-light count.
@@ -648,7 +647,14 @@ export function renderIndoorView(
   for (let g = 0; g < groups.length; g++) padsWanted = Math.max(padsWanted, total - lightsIn[g]);
   // New pads append after the snapshot (index >= n), hidden; showPads alone drives them.
   const pads = padLights(scene, padsWanted);
-  const showPads = (count: number) => { for (let i = 0; i < pads.length; i++) pads[i].visible = i < count; };
+  let shownPads = 0;
+  const showPads = (count: number) => {
+    while (shownPads < count) pads[shownPads++].visible = true;
+    while (shownPads > count) pads[--shownPads].visible = false;
+  };
+  const show = (list: number[], visible: boolean) => {
+    for (const i of list) kids[i].visible = visible;
+  };
   const autoClear = renderer.autoClear;
   const background = scene.background;
   const info = renderer.info;
@@ -659,16 +665,19 @@ export function renderIndoorView(
     scene.matrixWorldAutoUpdate = false;
     camera.matrixWorldAutoUpdate = false;
     if (info && infoAutoReset && (backdrop || groups.length > 1)) { info.reset(); info.autoReset = false; }
+    // Without a backdrop the first cell group can stay visible throughout the first draw.
+    for (let g = backdrop ? 0 : 1; g < groups.length; g++) show(inside[g], false);
     if (backdrop) {
-      for (let i = 0; i < n; i++) kids[i].visible = shown[i] && pass[i] < 0;
       showPads(insideLights);
       renderer.render(scene, camera);
       renderer.autoClear = false;
       renderer.clearDepth();
       scene.background = null;
     }
+    show(outside, false);
     for (let g = 0; g < groups.length; g++) {
-      for (let i = 0; i < n; i++) kids[i].visible = shown[i] && (pass[i] === g || pass[i] === PASS_BOTH);
+      if (g > 0) show(inside[g - 1], false);
+      if (backdrop || g > 0) show(inside[g], true);
       showPads(total - lightsIn[g]);
       const r = groups[g];
       if (r) { renderer.setScissor!(r.x, r.y, r.w, r.h); renderer.setScissorTest!(true); scissored = true; }
@@ -685,7 +694,8 @@ export function renderIndoorView(
     scene.background = background;
     renderer.autoClear = autoClear;
     if (scissored && size) { renderer.setScissor!(0, 0, size.x, size.y); renderer.setScissorTest!(scissorWas); }
-    for (let i = 0; i < n; i++) kids[i].visible = shown[i];
+    show(outside, true);
+    for (let g = 0; g < groups.length; g++) show(inside[g], true);
     showPads(0);
   }
 }
@@ -741,11 +751,11 @@ function floodedContext(ctx: IndoorViewContext, camera: THREE.Camera): IndoorVie
 }
 
 /** Per-frame scratch (renderIndoorView is not re-entrant). */
-const shownScratch: boolean[] = [];
-const passScratch: number[] = [];
+const outsideScratch: number[] = [];
+const insideScratch = Array.from({ length: MAX_CELL_CLIP_GROUPS }, (): number[] => []);
 const groupScratch: (PixelRect | null)[] = [null];
 const groupCells = new Map<number, number>();
-const lightsScratch: number[] = [];
+const lightsScratch = new Array<number>(MAX_CELL_CLIP_GROUPS);
 const sizeScratch = new THREE.Vector2();
 const floodClips = new Map<number, ClipRect>();
 const floodCells = new Set<number>();

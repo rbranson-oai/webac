@@ -17,7 +17,7 @@
  * 46-51; retail CEnchantmentRegistry::PurgeEnchantments @ 00594de0,
  * CACQualities::InqLoad @ 0058f130.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -126,6 +126,38 @@ describe('EnchantmentManager registry — ACE GetEnchantments_TopLayer stacking'
 });
 
 describe('EnchantmentManager registry — add / remove / purge / vitae slot', () => {
+  it('reuses the winning layers between reads and reselects after each registry change', () => {
+    const m = new EnchantmentManager();
+    const strength = AttributeId.Strength;
+    const low = attrBuff(strength, 7, { spellId: 11, spellCategory: 5, powerLevel: 10 });
+    const high = attrBuff(strength, 12, { spellId: 12, spellCategory: 5, powerLevel: 20 });
+    const read = () => m.getAttributeModAdditive(strength);
+    const scan = vi.spyOn(m, 'getTopLayer');
+    m.loadRegistry([low, high]);
+    for (let i = 0; i < 50; i++) expect(read()).toBe(12);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(m.getAttributeModAdditive(AttributeId.Self)).toBe(0);
+    expect(m.getAttributeModMultiplier(strength)).toBe(1);
+    // Callers can still work with their own copy of the selected list.
+    m.getTopLayer(Attribute | Additive, strength, true).pop();
+    expect(read()).toBe(12);
+    m.upsertRegistryEntry({ ...high, powerLevel: 5 });
+    expect(read()).toBe(7);
+    m.removeRegistryEntry(low.spellId, low.layer);
+    expect(read()).toBe(12);
+    m.upsertRegistryEntry(ench({ statModType: Attribute | MultipleStat | Additive, statModKey: 0, statModValue: -3 }));
+    expect(read()).toBe(9);
+    expect(m.getAttributeModAdditive(AttributeId.Self)).toBe(-3);
+    m.purgeBadRegistry();
+    expect(read()).toBe(12);
+    m.purgeRegistry();
+    expect(read()).toBe(0);
+    m.loadRegistry([low]);
+    expect(read()).toBe(7);
+    m.clearRegistry();
+    expect(read()).toBe(0);
+  });
+
   it('vitae lives in its own slot; getVitae is its StatModValue, 1.0 without', () => {
     const m = new EnchantmentManager();
     expect(m.getVitae()).toBe(1.0);
@@ -275,6 +307,12 @@ describe('PlayerState vitals — ACE CreatureVital.GetMaxValue', () => {
     ps.serverIntProps.set(PropertyInt.Enlightenment, 2);
     ps.serverIntProps.set(PropertyInt.GearMaxHealth, 1);
     expect(ps.health.max).toBe(148);
+    ps.serverIntProps.delete(PropertyInt.GearMaxHealth);
+    expect(ps.getVitalBaseMax(VitalId.Health)).toBe(147);
+    ps.serverIntProps = new Map([[PropertyInt.GearMaxHealth, 7]]);
+    expect(ps.health.max).toBe(150);
+    ps.serverIntProps.clear();
+    expect(ps.health.max).toBe(143);
   });
 
   it('an Endurance buff raises max health and stamina; a max-health buff adds after', () => {
@@ -409,6 +447,127 @@ describe.skipIf(!domWindow)('GameUI.syncFromPlayerState shows buffed attributes 
     expect(run).toMatchObject({ base: 100, effective: 150 });
     // the old `STR * 150` override no longer clobbers the real capacity
     expect(ui.burdenMax).toBe(31500);
+  });
+
+  it('skips the fallback skill formula when current and base values are available', () => {
+    const ps = new PlayerState();
+    const fallback = vi.spyOn(ps.skills, 'getTotal');
+    ui.syncFromPlayerState(ps);
+    expect(fallback).not.toHaveBeenCalled();
+    Object.defineProperty(ps, 'getSkillBase', { value: undefined });
+    ps.enchantments.upsertRegistryEntry(attrBuff(AttributeId.Quickness, 20));
+    ui.syncFromPlayerState(ps);
+    expect(fallback).toHaveBeenCalledTimes(SKILL_TABLE.size);
+    const run = ui.charInfo.skills.find((sk: { id: number }) => sk.id === SkillId.Run);
+    expect(run).toMatchObject({ base: 10, effective: 30 });
+  });
+
+  it('shares unchanged stat rows, keeping the last displayed snapshot intact through partial raises', () => {
+    const ps = new PlayerState();
+    ps.vitals.initToMax(ps.attributes);
+    const read = () => {
+      ui.syncFromPlayerState(ps);
+      return ui.charInfo;
+    };
+    const first = read();
+    const same = read();
+    expect(same.attributes.focus).toBe(first.attributes.focus);
+    expect(same.vitals.health).toBe(first.vitals.health);
+    ps.attributes.setExperienceSpent(AttributeId.Focus, 8);
+    ps.vitals.setExperienceSpent(VitalId.Health, 15);
+    const raised = read();
+    expect(raised.attributes.focus.xp).toBe(8);
+    expect(raised.vitals.health.xp).toBe(15);
+    expect(first.attributes.focus.xp).not.toBe(8);
+    expect(first.vitals.health.xp).not.toBe(15);
+    expect(raised.attributes.endurance).toBe(first.attributes.endurance);
+    expect(raised.vitals.mana).toBe(first.vitals.mana);
+    ps.enchantments.upsertRegistryEntry(attrBuff(AttributeId.Endurance, 20));
+    const buffed = read();
+    expect(buffed.attributes.endurance.buffed).toBe(first.attributes.endurance.buffed + 20);
+    expect(buffed.vitals.health.max).toBe(first.vitals.health.max + 10);
+    expect(buffed.vitals.health.baseMax).toBe(first.vitals.health.baseMax);
+  });
+
+  it('reuses the sorted census through unrelated HUD changes and refreshes every skill input', () => {
+    const ps = new PlayerState();
+    const compute = vi.spyOn(ps, 'getSkillCurrent');
+    const modifiers = vi.spyOn(ps, 'statMods', 'get');
+    const sync = () => {
+      ui.syncFromPlayerState(ps);
+      return ui.charInfo.skills.find((s: { id: number }) => s.id === SkillId.Run);
+    };
+    expect(sync()).toMatchObject({ base: 10, effective: 10 });
+    expect(modifiers).toHaveBeenCalledTimes(1);
+    const first = ui.charInfo.skills;
+    for (let i = 1; i <= 15; i++) {
+      ps.availableLuminance = BigInt(i);
+      ps.vitals.setCurrent(VitalId.Mana, i, ps.attributes);
+      sync();
+      expect(ui.charInfo.skills).toBe(first);
+      expect(ui.charInfo.availableLuminance).toBe(BigInt(i));
+      expect(ui.charInfo.vitals.mana.current).toBe(ps.mana.current);
+    }
+    expect(compute).toHaveBeenCalledTimes(SKILL_TABLE.size);
+
+    ps.attributes.setInnate(AttributeId.Quickness, 100);
+    expect(sync()).toMatchObject({ base: 100, effective: 100 });
+    ps.attributes.setRaises(AttributeId.Quickness, 2);
+    expect(sync()).toMatchObject({ base: 102, effective: 102 });
+    ps.skills.trainSkill(SkillId.Run);
+    expect(sync()).toMatchObject({ status: 'Trained' });
+    ps.skills.specializeSkill(SkillId.Run);
+    expect(sync()).toMatchObject({ status: 'Specialized' });
+    ps.skills.raiseSkill(SkillId.Run, [], [0, 50], 50);
+    expect(sync()).toMatchObject({ raises: 1, base: 103 });
+    ps.skills.setSkill(SkillId.Run, 3, 1, 10, 55);
+    expect(sync()).toMatchObject({ base: 113, pp: 55 });
+    ps.skills.setSkill(SkillId.Run, 3, 1, 10, 56);
+    expect(sync().pp).toBe(56);
+    ps.serverIntProps.set(PropertyInt.LumAugAllSkills, 7);
+    modifiers.mockClear();
+    expect(sync()).toMatchObject({ base: 120, effective: 120 });
+    expect(modifiers).toHaveBeenCalledTimes(1);
+    ps.enchantments.upsertRegistryEntry(vitae(0.75));
+    expect(sync().effective).toBe(90);
+    ps.enchantments.removeRegistryEntry(VITAE_SPELL_ID, 0);
+    expect(sync().effective).toBe(120);
+    ps.enchantments.upsertRegistryEntry(ench({ statModType: Skill | SingleStat | Additive, statModKey: SkillId.Run, statModValue: -5 }));
+    expect(sync().effective).toBe(115);
+    ps.enchantments.purgeBadRegistry();
+    expect(sync().effective).toBe(120);
+    ps.skills = new SkillSystem(new Map());
+    expect(sync()).toMatchObject({ base: 109, effective: 109, sac: undefined });
+    ui.syncFromPlayerState(new PlayerState());
+    expect(ui.charInfo.skills.find((s: { id: number }) => s.id === SkillId.Run).base).toBe(10);
+  });
+
+  it('resyncs after the skill table arrives and after optimistic training and raises', () => {
+    const ps = new PlayerState();
+    const { skillTable, raiseCallbacks, xpCostTables } = ui;
+    try {
+      ui.skillTable = null;
+      ui.syncFromPlayerState(ps);
+      expect(ui.charInfo.skills).toEqual([]);
+      ui.skillTable = { skills: new Map([[SkillId.Run, { ...SKILL_TABLE.get(SkillId.Run), name: 'Run', trainedCost: 1 }]]) };
+      ui.raiseCallbacks = { onTrainSkill: vi.fn(), onRaiseSkill: vi.fn() };
+      ui.xpCostTables = { trainedSkill: [0, 100, 500] };
+      ps.xp.setXp(1000n, 1000n);
+      ps.xp.setSkillCredits(2, 2);
+      ui.syncFromPlayerState(ps);
+      expect(ui.agentTrainSkill('Run').ok).toBe(true);
+      expect(ui.charInfo.skills[0].status).toBe('Trained');
+      ui.syncFromPlayerState(ps);
+      expect(ui.charInfo.skills[0].status).toBe('Unusable');
+      ps.skills.trainSkill(SkillId.Run);
+      ui.syncFromPlayerState(ps);
+      expect(ui.agentRaise('Run').ok).toBe(true);
+      expect(ui.charInfo.skills[0].raises).toBe(1);
+      ui.syncFromPlayerState(ps);
+      expect(ui.charInfo.skills[0].raises).toBe(0);
+    } finally {
+      Object.assign(ui, { skillTable, raiseCallbacks, xpCostTables });
+    }
   });
 
   it('syncFromPlayerState keeps the server EncumbranceVal (playwebac.com showed a new character at 300%)', () => {

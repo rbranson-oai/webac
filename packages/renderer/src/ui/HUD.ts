@@ -138,6 +138,8 @@ export class HUD {
    * InqPlayerCoords number instead (MapMarkers.radarCoordinateReadout).
    */
   acCoordinates: string = '0.0N, 0.0W';
+  private coordCellX = NaN;
+  private coordCellZ = NaN;
   /** Current frames per second. */
   fps: number = 0;
   /** Connection/server status message for status bar. */
@@ -271,7 +273,11 @@ export class HUD {
     // The client's own coordinate readout, as the radar and map print it:
     // CPlayerSystem::InqPlayerCoords' cell-quantized (c − 1024) × 0.1 + 0.5,
     // "%.1f%s, %.1f%s". ACE's server formula (formatMapCoord) reads 0.1 lower.
-    this.acCoordinates = mapCoordinateText(mapCoordsOfCell(Math.floor(x / CELL_LENGTH), Math.floor(z / CELL_LENGTH)));
+    const cellX = Math.floor(x / CELL_LENGTH), cellZ = Math.floor(z / CELL_LENGTH);
+    if (cellX === this.coordCellX && cellZ === this.coordCellZ) return;
+    this.coordCellX = cellX;
+    this.coordCellZ = cellZ;
+    this.acCoordinates = mapCoordinateText(mapCoordsOfCell(cellX, cellZ));
   }
 
   /**

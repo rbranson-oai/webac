@@ -20,6 +20,26 @@ const srgb = (lin: number) => {
 };
 
 describe('VISUAL.paperdoll-doll-dark — offscreen viewport readback', () => {
+  it('matches bytewise conversion for all channel values, including unaligned subviews and transparent pixels', () => {
+    const w = 17, h = 19;
+    for (const [srcOffset, dstOffset] of [[4, 8], [1, 4], [4, 3]]) {
+      const src = new Uint8Array(w * h * 4 + 16).subarray(srcOffset, srcOffset + w * h * 4);
+      const storage = new Uint8ClampedArray(w * h * 4 + 16).fill(199);
+      const out = storage.subarray(dstOffset, dstOffset + w * h * 4);
+      const expected = new Uint8ClampedArray(out.length);
+      for (let i = 0; i < w * h; i++) {
+        if (i < 256) src.set([i, (i * 79) & 255, 255 - i, (i * 113) & 255], i * 4);
+        const j = (h - 1 - Math.floor(i / w)) * w + i % w;
+        const [r, g, b, a] = src.subarray(i * 4, i * 4 + 4);
+        expected.set([srgb(r), srgb(g), srgb(b), a], j * 4);
+      }
+      copyRenderTargetToImageData(src, w, h, out);
+      expect(out).toEqual(expected);
+      expect(storage[dstOffset - 1]).toBe(199);
+      expect(storage[dstOffset + out.length]).toBe(199);
+    }
+  });
+
   it('encodes RGB linear → sRGB (the screen framebuffer transfer) and leaves alpha alone', () => {
     const px = new Uint8Array([5, 5, 3, 255]);
     const out = new Uint8ClampedArray(4);

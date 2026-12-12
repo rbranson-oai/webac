@@ -44,18 +44,15 @@ describe('minimize_object_lighting — the per-part reach test (JS mirror)', () 
 
 describe('VISUAL.dungeon-lighting-saturation — the cellobject shader gates the point loop by the part sphere', () => {
   const vsrc = THREE.ShaderLib.lambert.vertexShader;
-  const UNROLL = /#pragma unroll_loop_start\s+for\s*\(\s*int\s+i\s*=\s*(\d+)\s*;\s*i\s*<\s*(\d+)\s*;\s*i\s*\+\+\s*\)\s*{([\s\S]+?)}\s+#pragma unroll_loop_end/g;
-
-  it('the gate sits inside the unrolled point loop, under the cellobject define only', () => {
+  it('the gate sits inside the active point loop, under the cellobject define only', () => {
     const cell = patchLambertVertex(vsrc, 'cellobject');
     expect(cell).toContain(`uniform vec4 ${PART_SPHERE_UNIFORM};`);
     expect(cell).toContain(`float falloff = light.distance / ${RETAIL_LIGHT_RANGE_ADJUST};`);
     expect(cell).toContain(`return dot( dc, dc ) - ( falloff + r ) * ( falloff + r ) < ${RETAIL_F_EPSILON};`);
-    const numbered = cell.replace(/NUM_DIR_LIGHTS/g, '1').replace(/NUM_POINT_LIGHTS/g, '3');
-    const loops = [...numbered.matchAll(UNROLL)];
-    const pointLoop = loops.find((l) => l[3].includes('acPointLight'))!;
-    expect(pointLoop[3]).toContain(`#ifdef ${CELLOBJECT_DEFINE}`);
-    expect(pointLoop[3]).toContain('if ( acPartLit( pointLights[ i ], acPartC.xyz, acPartR ) )');
+    const pointLoop = cell.slice(cell.indexOf('for ( int i = 0; i < acCount; i ++ )'), cell.indexOf('acSum += acPointLight'));
+    expect(pointLoop).toContain('PointLight light = PointLight( posRange.xyz, colorDecay.xyz, posRange.w, colorDecay.w );');
+    expect(pointLoop).toContain(`#ifdef ${CELLOBJECT_DEFINE}`);
+    expect(pointLoop).toContain('if ( acPartLit( light, acPartC.xyz, acPartR ) )');
     // The centre goes through the instance matrix for the batched furniture.
     expect(cell).toMatch(/#ifdef USE_INSTANCING\s+acPartC = instanceMatrix \* acPartC;/);
     // Every other kind compiles the gate out (same text, no define).

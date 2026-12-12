@@ -20,7 +20,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { existsSync } from 'node:fs';
 import * as THREE from 'three';
-import { renderSceneToCanvas, rendererContextLost } from '../packages/renderer/src/ui/CreatureViewRender.js';
+import { CreatureViewBuffer, renderSceneToCanvas, rendererContextLost } from '../packages/renderer/src/ui/CreatureViewRender.js';
 import { installMirrorAwareCulling, mirrorCameraX, type MirrorCullingRenderer } from '../packages/renderer/src/scene/WorldMirror.js';
 import { noteDatMiss, noteDatMissResolved, DAT_ARRIVAL_COALESCE_MS } from '../packages/dat-parser/src/streaming/DatMiss.js';
 import { PreviewBuildHold } from '../packages/renderer/src/ui/PreviewBuildHold.js';
@@ -63,6 +63,60 @@ describe('renderSceneToCanvas and a lost WebGL context', () => {
   scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()));
   const camera = new THREE.PerspectiveCamera();
 
+  it('reuses only matching frames and releases resources on resize, loss, renderer changes and close', () => {
+    const buffer = new CreatureViewBuffer();
+    const state = { lost: false, draws: [] as number[] };
+    const r = fakeRenderer(state) as unknown as THREE.WebGLRenderer;
+    const canvas = fakeCanvas();
+    const draw = () => renderSceneToCanvas(r, scene, camera, canvas as never, buffer);
+    let disposed = 0;
+    const watch = () => {
+      const frame = buffer.prepare(r, canvas.width, canvas.height);
+      frame.target.addEventListener('dispose', () => disposed++);
+      return frame;
+    };
+    expect(draw()).toBe(true);
+    const first = watch();
+    expect(draw()).toBe(true);
+    expect(buffer.prepare(r, 4, 4)).toBe(first);
+    expect(canvas.put[1]).toBe(canvas.put[0]);
+    expect(disposed).toBe(0);
+
+    canvas.width = 6;
+    expect(draw()).toBe(true);
+    expect(watch().pixels).toHaveLength(6 * 4 * 4);
+    expect(disposed).toBe(1);
+    state.lost = true;
+    expect(draw()).toBe(false);
+    expect(canvas.put).toHaveLength(3);
+    expect(disposed).toBe(2);
+    state.lost = false;
+    expect(draw()).toBe(true);
+    watch();
+    const other = fakeRenderer(state) as unknown as THREE.WebGLRenderer;
+    buffer.prepare(other, 6, 4).target.addEventListener('dispose', () => disposed++);
+    expect(disposed).toBe(3);
+    buffer.dispose();
+    buffer.dispose();
+    expect(disposed).toBe(4);
+  });
+
+  it('restores the world renderer after a failed portrait draw', () => {
+    const r = fakeRenderer({ lost: false, draws: [] }) as unknown as THREE.WebGLRenderer;
+    const previous = new THREE.WebGLRenderTarget(9, 9);
+    let bound: unknown;
+    let alpha = 0.45;
+    r.getRenderTarget = () => previous;
+    r.setRenderTarget = t => { bound = t; };
+    r.getClearAlpha = () => alpha;
+    r.setClearAlpha = a => { alpha = a; };
+    r.render = () => { throw new Error('test draw failure'); };
+    expect(() => renderSceneToCanvas(r, scene, camera, fakeCanvas() as never)).toThrow('test draw failure');
+    expect(bound).toBe(previous);
+    expect(alpha).toBe(0.45);
+    previous.dispose();
+  });
+
   it('a live context draws and copies the frame into the canvas', () => {
     const state = { lost: false, draws: [] as number[] };
     const canvas = fakeCanvas();
@@ -78,6 +132,16 @@ describe('renderSceneToCanvas and a lost WebGL context', () => {
     const canvas = fakeCanvas();
     expect(renderSceneToCanvas(fakeRenderer(state) as never, scene, camera, canvas as never)).toBe(false);
     expect(state.draws).toEqual([]);
+    expect(canvas.put).toHaveLength(0);
+  });
+
+  it('skips readback if the context is lost during drawing', () => {
+    const state = { lost: false, draws: [] as number[] };
+    const renderer = fakeRenderer(state);
+    renderer.render = () => { state.lost = true; };
+    renderer.readRenderTargetPixels = () => { throw new Error('read after context loss'); };
+    const canvas = fakeCanvas();
+    expect(renderSceneToCanvas(renderer as never, scene, camera, canvas as never)).toBe(false);
     expect(canvas.put).toHaveLength(0);
   });
 

@@ -325,14 +325,18 @@ export function nametagTextureFromCanvas(canvas: HTMLCanvasElement): { texture: 
   return { texture, width: canvas.width, height: canvas.height };
 }
 
-interface Line { sprite: THREE.Sprite; key: string; aspect: number }
-interface Tag { tag: Line; ticker: Line; lift: number; tickerShown: boolean; tagSize: number; tickerSize: number }
+interface TagImage { texture: THREE.Texture; key: string; rgb: number; text: string; aspect: number; users: number }
+interface Line { sprite: THREE.Sprite; image: TagImage | null }
+interface Tag { tag: Line; ticker: Line; lift: number; tickerShown: boolean; seen: boolean; tickerSize: number }
 
 /** The sprites in the scene: one tag line and one ticker line per tagged object, pooled. */
 export class NametagOverlay {
   readonly group = new THREE.Group();
   private tags = new Map<number, Tag>();
   private pool: Line[] = [];
+  // Creatures of one type and players with the same allegiance often carry
+  // identical labels. Only live sprites retain their shared canvas texture.
+  private images = new Map<string, TagImage>();
   /** Texture draws since construction (tests: unchanged text draws nothing). */
   textureDraws = 0;
 
@@ -356,61 +360,74 @@ export class NametagOverlay {
     sprite.renderOrder = 11;
     sprite.frustumCulled = true;
     sprite.raycast = () => {}; // never under the mouse
-    return { sprite, key: '', aspect: 1 };
+    return { sprite, image: null };
+  }
+
+  private releaseImage(l: Line): void {
+    const image = l.image;
+    if (!image) return;
+    l.sprite.material.map = null;
+    l.image = null;
+    if (--image.users === 0) {
+      this.images.delete(image.key);
+      image.texture.dispose();
+    }
   }
 
   private release(l: Line): void {
-    const mat = l.sprite.material;
-    mat.map?.dispose();
-    mat.map = null;
-    l.key = '';
+    this.releaseImage(l);
     l.sprite.visible = false;
     l.sprite.removeFromParent();
     if (this.pool.length < NAMETAG_MAX * 2) this.pool.push(l);
-    else mat.dispose();
+    else l.sprite.material.dispose();
   }
 
   /** Point `l` at `text` in `argb`; redraws only on a change. Returns whether it shows. */
   private setLine(l: Line, text: string | null, argb: number, size: number): boolean {
     if (!text || size <= 0) { l.sprite.visible = false; return false; }
-    const { css, alpha } = argbToCss(argb);
-    const key = `${css}|${text}`;
-    if (key !== l.key) {
-      const t = this.textures(text, css);
-      if (!t) { l.sprite.visible = false; return false; }
-      this.textureDraws++;
+    // Most updates move a line or change its opacity. Keep the common path
+    // free of colour conversions and composite strings.
+    const rgb = argb & 0xffffff;
+    if (!l.image || rgb !== l.image.rgb || text !== l.image.text) {
+      const key = `${rgb}|${text}`;
+      let image = this.images.get(key);
+      if (!image) {
+        const t = this.textures(text, argbToCss(argb).css);
+        if (!t) { l.sprite.visible = false; return false; }
+        this.textureDraws++;
+        image = { key, rgb, text, texture: t.texture, aspect: t.height > 0 ? t.width / t.height : 1, users: 0 };
+        this.images.set(key, image);
+      }
+      this.releaseImage(l);
+      image.users++;
+      l.image = image;
       const mat = l.sprite.material;
-      mat.map?.dispose();
-      mat.map = t.texture;
+      mat.map = image.texture;
       mat.needsUpdate = true;
-      l.key = key;
-      l.aspect = t.height > 0 ? t.width / t.height : 1;
     }
-    l.sprite.material.opacity = alpha;
-    l.sprite.scale.set(size * l.aspect, size, 1);
+    l.sprite.material.opacity = (argb >>> 24) / 255;
+    l.sprite.scale.set(size * l.image.aspect, size, 1);
     l.sprite.visible = true;
     return true;
   }
 
   /** The tags to show (chooseNametags). Objects no longer listed lose theirs. */
   setTags(entries: readonly NametagEntry[]): void {
-    const keep = new Set<number>();
     for (const e of entries) {
-      keep.add(e.guid);
       let t = this.tags.get(e.guid);
       if (!t) {
-        t = { tag: this.line(), ticker: this.line(), lift: 0, tickerShown: false, tagSize: 0, tickerSize: 0 };
+        t = { tag: this.line(), ticker: this.line(), lift: 0, tickerShown: false, seen: false, tickerSize: 0 };
         this.group.add(t.tag.sprite, t.ticker.sprite);
         this.tags.set(e.guid, t);
       }
       t.lift = e.lift;
-      t.tagSize = e.display.tagSize;
+      t.seen = true;
       t.tickerSize = e.display.tickerSize;
       this.setLine(t.tag, e.tag, e.display.tagColor, e.display.tagSize);
       t.tickerShown = this.setLine(t.ticker, e.ticker, e.display.tickerColor, e.display.tickerSize);
     }
     for (const [guid, t] of this.tags) {
-      if (keep.has(guid)) continue;
+      if (t.seen) { t.seen = false; continue; }
       this.release(t.tag);
       this.release(t.ticker);
       this.tags.delete(guid);
@@ -427,7 +444,7 @@ export class NametagOverlay {
       const y = p.y + t.lift;
       t.ticker.sprite.position.set(p.x, y, p.z);
       t.tag.sprite.position.set(p.x, y + (t.tickerShown ? t.tickerSize : 0), p.z);
-      t.tag.sprite.visible = t.tag.key !== '';
+      t.tag.sprite.visible = t.tag.image !== null;
       t.ticker.sprite.visible = t.tickerShown;
     }
   }

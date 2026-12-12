@@ -139,6 +139,9 @@ export class ACFontRenderer {
    */
   private tintedSheets = new Map<string, HTMLCanvasElement>();
   private tintedBackgrounds = new Map<string, HTMLCanvasElement>();
+  // A streamed font replacement must recreate its labels. Only take back
+  // single-line surfaces drawn by this particular font instance.
+  private labelCanvases = new WeakSet<Element>();
 
   constructor(font: ACFont) {
     this.font = font;
@@ -223,6 +226,8 @@ export class ACFontRenderer {
     const bgOk = !this.backgroundSource || this.backgroundCanvas !== null;
     if (!fgOk || !bgOk || !this.unhealthy) return;
     this.unhealthy = false;
+    // The browser may have discarded individual labels along with the sheet.
+    this.labelCanvases = new WeakSet();
     for (const listener of [...this.healListeners]) {
       try { listener(); } catch (e) { console.warn('[AC] font heal listener failed:', e); }
     }
@@ -410,12 +415,19 @@ export class ACFontRenderer {
     outlineColor?: string,
   ): TextLayout {
     const layout = this.layoutText(text);
+    this.drawLayout(ctx, layout, x, y, color, outlineColor);
+    return layout;
+  }
+
+  private drawLayout(
+    ctx: CanvasRenderingContext2D, layout: TextLayout, x: number, y: number, color?: string, outlineColor?: string,
+  ): void {
     // isReady rebuilds a sheet that came back blank (rate-limited) before giving up.
-    if (layout.glyphs.length === 0 || !this.isReady || !this.spritesheetCanvas) return layout;
+    if (layout.glyphs.length === 0 || !this.isReady || !this.spritesheetCanvas) return;
 
     if (outlineColor) this.renderOutlineToCanvas(ctx, layout, x, y, outlineColor);
     // The outline's tint can find the sheet itself blank and drop it.
-    if (!this.spritesheetCanvas) return layout;
+    if (!this.spritesheetCanvas) return;
 
     // A tinted run draws from the colour's pre-tinted sheet; an untinted one from the sheet itself.
     const sheet = color ? this.tinted(this.tintedSheets, this.spritesheetCanvas, color) : this.spritesheetCanvas;
@@ -429,8 +441,6 @@ export class ACFontRenderer {
         charDesc.width, charDesc.height,
       );
     }
-
-    return layout;
   }
 
   /**
@@ -438,21 +448,33 @@ export class ACFontRenderer {
    * Returns the canvas element. With `outlineColor` the canvas is grown by
    * `outlinePadding` on every side and the text drawn at that inset, so the
    * caller keeps the glyphs where they were by pulling the canvas back with
-   * negative margins (`GameUI.renderACText`).
+   * negative margins (`GameUI.renderACText`). A caller replacing its own
+   * noninteractive label may hand back the old element for reuse.
    */
-  renderTextToCanvas(text: string, color?: string, scale = 1, outlineColor?: string): HTMLCanvasElement {
+  renderTextToCanvas(text: string, color?: string, scale = 1, outlineColor?: string, previous?: Element | null): HTMLCanvasElement {
     const layout = this.layoutText(text);
     const pad = outlineColor ? this.outlinePadding : { x: 0, y: 0 };
-    const canvas = document.createElement('canvas');
+    const old = previous && this.labelCanvases.has(previous) ? previous as HTMLCanvasElement : null;
+    const oldCtx = old?.getContext('2d');
+    const canvas = old && oldCtx && !oldCtx.isContextLost?.() ? old : document.createElement('canvas');
+    if (canvas === old) {
+      // Margins, justification, truncation, and font metadata all belong to
+      // the previous run. Setting width below resets the pixels and transform
+      // even for a same-size replacement.
+      for (const key of canvas.getAttributeNames()) {
+        if (key !== 'width' && key !== 'height') canvas.removeAttribute(key);
+      }
+    } else this.labelCanvases.add(canvas);
     canvas.width = Math.max(1, Math.ceil((layout.width + 2 * pad.x) * scale));
-    canvas.height = Math.max(1, Math.ceil((layout.height + 2 * pad.y) * scale));
+    const height = Math.max(1, Math.ceil((layout.height + 2 * pad.y) * scale));
+    if (canvas !== old || canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext('2d')!;
 
     if (scale !== 1) {
       ctx.scale(scale, scale);
     }
 
-    if (layout.glyphs.length > 0) this.renderToCanvas(ctx, text, pad.x, pad.y, color, outlineColor);
+    this.drawLayout(ctx, layout, pad.x, pad.y, color, outlineColor);
 
     return canvas;
   }
@@ -530,9 +552,10 @@ export class ACFontRenderer {
    */
   measureWrappedText(text: string, maxWidth: number): { width: number; height: number; lines: number } {
     const lineHeight = this.lineHeight;
-    const lines = this.wrapText(text, maxWidth);
+    const widths: number[] = [];
+    const lines = this.wrapText(text, maxWidth, widths);
     let width = 0;
-    for (const line of lines) width = Math.max(width, this.layoutText(line).width);
+    for (const w of widths) width = Math.max(width, w);
     return { width: Math.ceil(width), height: lines.length * lineHeight, lines: lines.length };
   }
 
@@ -544,6 +567,31 @@ export class ACFontRenderer {
    */
   renderWrappedTextToCanvas(text: string, maxWidth: number, color?: string, scale = 1, outlineColor?: string, hJustify: number = 2): HTMLCanvasElement {
     return this.renderWrappedRunsToCanvas([{ text, color }], maxWidth, scale, outlineColor, hJustify);
+  }
+
+  /**
+   * Chat draws unscaled, left-aligned lines. Store only the bitmap through
+   * the last glyph, including overhangs and trailing advances. It remains
+   * valid from its own width up to (excluding) the first word that can move
+   * back to the preceding line. An overflowing word uses normal clipping.
+   */
+  renderChatBitmap(text: string, maxWidth: number, color: string): { canvas: HTMLCanvasElement; reflowAt: number } | null {
+    const breaks = { reflowAt: Infinity };
+    const lines = this.wrapText(text, maxWidth, undefined, breaks);
+    const layouts = lines.map(line => this.layoutText(line));
+    let right = 1;
+    for (const layout of layouts) {
+      for (const { charDesc, x } of layout.glyphs) {
+        right = Math.max(right, x + charDesc.width + Math.max(0, charDesc.horizontalOffsetAfter));
+      }
+    }
+    if (right > maxWidth) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(right);
+    canvas.height = Math.max(1, layouts.length * this.lineHeight);
+    const ctx = canvas.getContext('2d')!;
+    layouts.forEach((layout, i) => this.drawLayout(ctx, layout, 0, i * this.lineHeight, color));
+    return { canvas, reflowAt: breaks.reflowAt };
   }
 
   /**
@@ -566,22 +614,18 @@ export class ACFontRenderer {
     // 73px log where retail fits 4 full + a clipped fifth).
     const lineHeight = this.lineHeight;
     const effectiveMax = maxWidth / scale;
-    const lines = this.wrapText(text, effectiveMax);
+    const lineWidths: number[] = [];
+    const lines = this.wrapText(text, effectiveMax, lineWidths);
     const pad = outlineColor ? this.outlinePadding : { x: 0, y: 0 };
 
-    // Calculate total dimensions using layoutText for accuracy
+    // Word wrapping has already measured the exact glyph advances.
     const totalHeight = lines.length * lineHeight;
     let totalWidth = 0;
-    const lineWidths: number[] = [];
-    for (const line of lines) {
-      const layout = this.layoutText(line);
-      lineWidths.push(layout.width);
-      if (layout.width > totalWidth) totalWidth = layout.width;
-    }
+    for (const w of lineWidths) totalWidth = Math.max(totalWidth, w);
     const avail = Math.max(totalWidth, effectiveMax);
 
     // Use maxWidth as minimum canvas width to prevent clipping
-    const canvasWidth = Math.max(1, Math.ceil((Math.max(totalWidth, effectiveMax) + 2 * pad.x) * scale));
+    const canvasWidth = Math.max(1, Math.ceil((avail + 2 * pad.x) * scale));
 
     const canvas = document.createElement('canvas');
     canvas.width = canvasWidth;
@@ -593,22 +637,22 @@ export class ACFontRenderer {
     }
 
     if (this.isReady) {
-      const spans = lineSourceSpans(text, lines);
+      const spans = runs.length > 1 ? lineSourceSpans(text, lines) : null;
       // Run boundaries in the concatenated text: runs[k] covers [ends[k-1], ends[k]).
       const ends: number[] = [];
       let acc = 0;
       for (const r of runs) { acc += r.text.length; ends.push(acc); }
       let y = pad.y;
+      let k = 0;
       lines.forEach((line, i) => {
-        const x0 = pad.x + calcJustification(Math.floor(lineWidths[i]), avail, avail, hJustify);
-        const start = spans[i];
-        let k = 0;
+        let x = pad.x + calcJustification(Math.floor(lineWidths[i]), avail, avail, hJustify);
+        const start = spans?.[i] ?? 0;
         let off = 0;
         while (off < line.length) {
           while (k < ends.length - 1 && start + off >= ends[k]) k++;
           const segEnd = Math.min(line.length, ends[k] - start);
           const seg = line.slice(off, segEnd > off ? segEnd : line.length);
-          this.renderToCanvas(ctx, seg, x0 + this.measureText(line.slice(0, off)), y, runs[k].color, outlineColor);
+          x += this.renderToCanvas(ctx, seg, x, y, runs[k].color, outlineColor).width;
           off += seg.length;
         }
         y += lineHeight;
@@ -633,19 +677,24 @@ export class ACFontRenderer {
    *  paragraph independently. Consecutive "\n\n" produces an empty
    *  line in the output so vertical paragraph spacing is preserved.
    */
-  private wrapText(text: string, maxWidth: number): string[] {
+  private wrapText(text: string, maxWidth: number, widths?: number[], breaks?: { reflowAt: number }): string[] {
     const lines: string[] = [];
     const paragraphs = text.split('\n');
+    // DAT glyph advances are integers with no pair kerning. Adding each
+    // word once avoids rescanning an ever longer prefix at each space.
+    const space = this.measureText(' ');
 
     for (let p = 0; p < paragraphs.length; p++) {
       const paragraph = paragraphs[p];
       // Empty paragraphs (from "\n\n") preserve a blank line of vertical space.
       if (paragraph === '') {
         lines.push('');
+        widths?.push(0);
         continue;
       }
       const words = paragraph.split(' ');
       let currentLine = '';
+      let currentWidth = 0;
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         // CORE.17.s.a — leading spaces are glyphs too: GlyphList::Recalculate
@@ -654,16 +703,23 @@ export class ACFontRenderer {
         // "  powered by ACEmulator" keeps its two-space indent in the Wine
         // frame. Joining on `currentLine ?` dropped them (an empty first
         // word left currentLine empty).
-        const testLine = i === 0 ? word : currentLine + ' ' + word;
-        const testWidth = this.measureText(testLine);
+        const wordWidth = this.measureText(word);
+        const testWidth = currentWidth + (i === 0 ? 0 : space) + wordWidth;
         if (testWidth > maxWidth && currentLine) {
+          if (breaks) breaks.reflowAt = Math.min(breaks.reflowAt, testWidth);
           lines.push(currentLine);
+          widths?.push(currentWidth);
           currentLine = word;
+          currentWidth = wordWidth;
         } else {
-          currentLine = testLine;
+          currentLine = i === 0 ? word : currentLine + ' ' + word;
+          currentWidth = testWidth;
         }
       }
-      if (currentLine) lines.push(currentLine);
+      if (currentLine) {
+        lines.push(currentLine);
+        widths?.push(currentWidth);
+      }
     }
 
     return lines.length > 0 ? lines : [''];

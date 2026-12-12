@@ -218,6 +218,45 @@ describe('the sprite overlay', () => {
     expect(o.count).toBe(0);
   });
 
+  it('shares identical text across sprites at independent sizes and opacities until its last user leaves', () => {
+    const f = factory();
+    const o = new NametagOverlay(new THREE.Scene(), f.make);
+    const a = entry(1, 'Rat', '<x>'), b = entry(2, 'Rat', '<x>');
+    b.display.tagColor = 0x80ff0000;
+    b.display.tagSize = 0.25;
+    o.setTags([a, b]);
+    const first = o.spritesOf(1)!, second = o.spritesOf(2)!;
+    const shared = first.tag.material.map!;
+    expect(shared).toBe(second.tag.material.map);
+    expect(first.ticker.material.map).toBe(second.ticker.material.map);
+    expect(f.draws).toHaveLength(2);
+    expect(first.tag.material.opacity).toBe(1);
+    expect(second.tag.material.opacity).toBeCloseTo(128 / 255);
+    expect(first.tag.scale.y).toBe(0.15);
+    expect(second.tag.scale.y).toBe(0.25);
+    b.display.tagColor = 0x40ff0000;
+    b.display.tagSize = 0.3;
+    o.setTags([b, a, b]);
+    expect(o.count).toBe(2);
+    expect(second.tag.material.map).toBe(shared);
+    expect(second.tag.material.opacity).toBeCloseTo(64 / 255);
+    expect(second.tag.scale.y).toBe(0.3);
+    expect(f.draws).toHaveLength(2);
+    let disposed = 0;
+    shared.addEventListener('dispose', () => { disposed++; });
+    a.display.tagColor = 0xff00ffff;
+    o.setTags([a, b]);
+    expect(first.tag.material.map).not.toBe(shared);
+    expect(second.tag.material.map).toBe(shared);
+    expect(disposed).toBe(0);
+    o.setTags([a]);
+    expect(disposed).toBe(1);
+    o.setTags([a, b]);
+    expect(o.spritesOf(2)!.tag.material.map).not.toBe(shared);
+    o.dispose();
+    expect(disposed).toBe(1);
+  });
+
   it('redraws a texture only when its text or colour changes, and reuses pooled sprites', () => {
     const scene = new THREE.Scene();
     const f = factory();

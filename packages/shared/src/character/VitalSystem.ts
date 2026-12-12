@@ -72,7 +72,7 @@ export interface VitalFormulaTable {
  */
 export interface VitalStatContext {
   enchantments?: EnchantmentManager | null;
-  mods?: PlayerStatMods | null;
+  mods?: Pick<PlayerStatMods, 'enlightenment' | 'gearMaxHealth'> | null;
 }
 
 /** Regen stance for vital regeneration */

@@ -28,7 +28,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { loadDomWindow, installDomGlobals, restoreDomGlobals } from './_harness/dom.js';
-import { VitalId } from '@ac/shared';
+import { AttributeId, SkillId, VitalId } from '@ac/shared';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const domWindow: any = await loadDomWindow({ innerWidth: 1024, innerHeight: 768 });
@@ -58,8 +58,10 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
     const IDS = [0x10000227, 0x10000228, 0x10000229, 0x10000538, 0x1000022a, 0x10000539, 0x1000022b, 0x1000022c];
     ui.layoutRenderer = {
       renderPanel: (_layoutId: number, parent: HTMLElement) => {
+        const wrapper = domWindow.document.createElement('div');
+        parent.appendChild(wrapper);
         const root = domWindow.document.createElement('div');
-        parent.appendChild(root);
+        wrapper.appendChild(root);
         const elements = new Map<number, HTMLElement>();
         const chrome = (parentEl: HTMLElement, id: number, ...kids: HTMLElement[]): HTMLElement => {
           const el = domWindow.document.createElement('div');
@@ -89,7 +91,7 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
         return {
           root, elements,
           setState: () => {}, setText: () => {}, setInteractive: () => {}, setVisible: () => {},
-          setTexture: () => {}, onClick: () => {}, close: () => { root.remove(); },
+          setTexture: () => {}, onClick: () => {}, close: () => { wrapper.remove(); },
         };
       },
       render: (_layoutId: number, parent: HTMLElement) => (ui.layoutRenderer.renderPanel(_layoutId, parent)),
@@ -101,10 +103,16 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
   });
 
   beforeEach(() => {
+    ui.charPanelHandle?.close();
     ui.charPanelVisible = false;
     ui.charPanel = null;
     ui.charPanelHandle = null;
     ui.charPanelTab = 'attributes';
+    ui.selectedStatRow = null;
+    ui.selectedSkillId = null;
+    ui.statRaiseAwaiting = false;
+    ui.setRaiseCallbacks({}, {});
+    ui.setStatLineText('eor');
   });
 
   function panelText(): string {
@@ -117,6 +125,8 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
     ui.syncFromPlayerState(state);
     ui.toggleCharPanel();
     expect(panelText()).toContain('5/5'); // full health at init
+    const health = ui.charPanelHandle.root.querySelector('[data-stat-row="vital:1"]');
+    const stamina = ui.charPanelHandle.root.querySelector('[data-stat-row="vital:3"]').lastElementChild;
 
     // Simulate a damage tick: server sends a bare current-value update.
     state.vitals.setCurrent(VitalId.Health, 2, state.attributes);
@@ -124,6 +134,136 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
 
     expect(panelText()).toContain('2/5');
     expect(panelText()).not.toContain('5/5');
+    expect(ui.charPanelHandle.root.querySelector('[data-stat-row="vital:1"]')).toBe(health);
+    expect(ui.charPanelHandle.root.querySelector('[data-stat-row="vital:3"]').lastElementChild).toBe(stamina);
+    health.click();
+    expect(ui.selectedStatRow).toEqual({ kind: 'vital', id: 1 });
+  });
+
+  it('keeps the scrolled skills list on a vital tick and refreshes pending header changes', () => {
+    const state = new PlayerState();
+    state.vitals.initToMax(state.attributes);
+    ui.syncFromPlayerState(state);
+    ui.toggleCharPage('skills');
+    const before = ui.charPanelHandle;
+    const list = before.elements.get(0x1000022c).querySelector('[data-element-id="0x1000023d"]');
+    list.scrollTop = 38;
+    state.vitals.setCurrent(VitalId.Mana, 4, state.attributes);
+    ui.refreshVitalsPanel(state);
+    expect(ui.charPanelHandle).toBe(before);
+    expect(list.scrollTop).toBe(38);
+
+    state.xp.setXp(456n, 123n);
+    ui.syncFromPlayerState(state); // an intervening frame has already seen the new XP
+    ui.refreshVitalsPanel(state);
+    expect(ui.charPanelHandle).toBe(before);
+    expect(list.scrollTop).toBe(38);
+    expect(panelText()).toContain('456');
+    expect(panelText()).toContain('123');
+  });
+
+  it('refreshes the 1999 footer when the selected vital changes', () => {
+    const state = new PlayerState();
+    state.vitals.initToMax(state.attributes);
+    ui.syncFromPlayerState(state);
+    ui.setStatLineText('ac1999');
+    ui.selectedStatRow = { kind: 'vital', id: 1 };
+    ui.toggleCharPanel();
+    const before = ui.charPanelHandle;
+    const footer = before.root.querySelector('[data-element-id="0x10000241"]');
+    const oldText = footer.textContent;
+    state.vitals.setCurrent(VitalId.Health, 3, state.attributes);
+    ui.refreshVitalsPanel(state);
+    expect(ui.charPanelHandle).toBe(before);
+    expect(footer.textContent).not.toBe(oldText);
+    expect(panelText()).toContain('3/5');
+  });
+
+  it('keeps the attribute list through partial XP, a rank change and the pending raise', () => {
+    const state = new PlayerState();
+    const sent: number[][] = [];
+    ui.setRaiseCallbacks({ onRaiseAttribute: (id: number, cost: number) => sent.push([id, cost]) },
+      { attribute: [0, 100, 275, 600] });
+    const id = AttributeId.Strength;
+    state.attributes.setExperienceSpent(id, 20);
+    state.xp.setXp(600n, 50n);
+    ui.syncFromPlayerState(state);
+    ui.selectedStatRow = { kind: 'attribute', id };
+    ui.toggleCharPanel();
+    const root = ui.charPanelHandle.root;
+    const row = root.querySelector('[data-stat-row="attr:1"]');
+    const raise = () => root.querySelector('[data-raise-button="0x10000246"]');
+    expect(raise().style.cursor).toBe('default');
+    state.attributes.setExperienceSpent(id, 60);
+    ui.refreshVitalsPanel(state);
+    expect(raise().style.cursor).toBe('pointer');
+    raise().click();
+    expect(sent).toEqual([[id, 40]]);
+    expect(raise().style.cursor).toBe('default');
+    state.attributes.setRaises(id, 1);
+    state.attributes.setExperienceSpent(id, 113);
+    state.xp.setXp(900n, 200n);
+    ui.refreshVitalsPanel(state);
+    expect(row.lastElementChild.textContent).toBe('11');
+    expect(ui.charPanelHandle.root.querySelector('[data-stat-row="attr:1"]')).toBe(row);
+    raise().click();
+    expect(sent).toEqual([[id, 40], [id, 162]]);
+  });
+
+  it('keeps selection and raise costs in sync with partial skill XP, grants and rank changes', () => {
+    const state = new PlayerState();
+    const sent: number[][] = [];
+    ui.setRaiseCallbacks({ onRaiseSkill: (id: number, cost: number) => sent.push([id, cost]) },
+      { trainedSkill: [0, 100, 275, 600] });
+    state.skills.setSkill(SkillId.Run, 2, 0, 0, 20);
+    state.skills.setSkill(SkillId.Jump, 2, 0, 0, 0);
+    state.xp.setXp(600n, 50n);
+    ui.syncFromPlayerState(state);
+    ui.selectedSkillId = SkillId.Run;
+    ui.toggleCharPage('skills');
+    const root = ui.charPanelHandle.root;
+    const row = (id: number) => root.querySelector(`[data-stat-row="skill:${id}"]`);
+    const raise = () => root.querySelector('[data-raise-button="0x10000246"]');
+    const refresh = () => { ui.syncFromPlayerState(state); ui.refreshCharPanel('values'); };
+    const run = row(SkillId.Run);
+    const jump = row(SkillId.Jump);
+    expect(raise().style.cursor).toBe('default');
+    state.skills.setSkill(SkillId.Run, 2, 0, 0, 65);
+    refresh();
+    expect(raise().style.cursor).toBe('pointer');
+    jump.click();
+    expect(ui.selectedSkillId).toBe(SkillId.Jump);
+    expect(raise().style.cursor).toBe('default');
+    expect(run.style.background).toBe('');
+    run.click();
+    expect(raise().style.cursor).toBe('pointer');
+    state.skills.setSkill(SkillId.Run, 2, 1, 0, 112);
+    refresh();
+    expect(run.lastElementChild.textContent).toBe('1');
+    expect(raise().style.cursor).toBe('default');
+    state.xp.setXp(900n, 200n);
+    refresh();
+    expect(ui.charPanelHandle.root).toBe(root);
+    expect(row(SkillId.Run)).toBe(run);
+    expect(row(SkillId.Jump)).toBe(jump);
+    raise().click();
+    expect(sent).toEqual([[SkillId.Run, 163]]);
+    expect(ui.raiseAwaiting).toBe(true);
+  });
+
+  it('rebuilds when a skill moves to a different training group', () => {
+    const state = new PlayerState();
+    state.skills.setSkill(SkillId.Run, 2, 0);
+    ui.syncFromPlayerState(state);
+    ui.toggleCharPage('skills');
+    const before = ui.charPanelHandle;
+    expect(panelText()).toContain('Trained Skills');
+    state.skills.specializeSkill(SkillId.Run);
+    ui.syncFromPlayerState(state);
+    ui.refreshCharPanel('values');
+    expect(ui.charPanelHandle).not.toBe(before);
+    expect(panelText()).toContain('Specialized Skills');
+    expect(panelText()).not.toContain('Trained Skills');
   });
 
   it('a max-vital update (training/raise) updates the open panel via refreshVitalsPanel', () => {
@@ -132,6 +272,7 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
     ui.syncFromPlayerState(state);
     ui.toggleCharPanel();
     expect(panelText()).toContain('10/10'); // full stamina at init
+    const before = ui.charPanelHandle;
 
     // Simulate a training raise: Stamina raises pushed from 0 to 20.
     state.vitals.setRaises(VitalId.Stamina, 20);
@@ -139,6 +280,7 @@ describe('BUG.char-panel-vitals-stale-on-tick — refreshVitalsPanel (behavioral
     ui.refreshVitalsPanel(state);
 
     expect(panelText()).toContain('30/30');
+    expect(ui.charPanelHandle).toBe(before);
   });
 
   it('without calling refreshVitalsPanel, a vitals mutation does NOT reach the rendered panel (proves the assertions above exercise the fix, not a tautology)', () => {

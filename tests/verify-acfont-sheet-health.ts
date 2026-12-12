@@ -230,6 +230,7 @@ describe('ACFontRenderer — a glyph sheet that reads back blank is not kept', (
       expect(r.needsRebuild).toBe(true);
       expect(r.isReady).toBe(true);              // rebuilt on this use
       expect(made).toHaveLength(2);
+      const previous = r.renderTextToCanvas('A');
       lost.add(made[1]);
       made[1].dispatchEvent(new domWindow.Event('contextlost'));
       ACFontRenderer.rebuildIntervalMs = 60_000;
@@ -237,6 +238,9 @@ describe('ACFontRenderer — a glyph sheet that reads back blank is not kept', (
       made[1].dispatchEvent(new domWindow.Event('contextrestored'));
       expect(r.needsRebuild).toBe(false);
       expect(r.isReady).toBe(true);
+      const next = r.renderTextToCanvas('B', undefined, 1, undefined, previous);
+      expect(next).not.toBe(previous);
+      expect(inked(next)).toBe(1);
     } finally {
       (document as { createElement: unknown }).createElement = orig;
     }

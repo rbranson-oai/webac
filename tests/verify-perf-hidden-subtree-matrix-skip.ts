@@ -98,13 +98,23 @@ describe('hidden-subtree matrix skip', () => {
     expectClose(part.matrixWorld, expectedWorld(part));
   });
 
-  it('children added after install are hooked too, and re-showing an object that was never stale costs nothing extra', () => {
+  it('leaves visibility alone until a root actually skips descendants, even when children arrive later', () => {
     const scene = new THREE.Scene(); installHiddenSubtreeMatrixSkip(scene);
     const { root, part } = npc('late');
-    scene.add(root);
+    const leaf = new THREE.Group();
+    leaf.visible = false;
+    scene.add(root, leaf);
     root.visible = false; root.visible = true;
-    expect(root.visible).toBe(true);
     scene.updateMatrixWorld();
+    expect(Object.getOwnPropertyDescriptor(root, 'visible')?.value).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(leaf, 'visible')?.value).toBe(false);
+    expectClose(part.matrixWorld, expectedWorld(part));
+
+    leaf.add(part);
+    leaf.position.x = 42;
+    scene.updateMatrixWorld();
+    expect(part.matrixWorld.elements[12]).toBe(0);
+    leaf.visible = true;
     expectClose(part.matrixWorld, expectedWorld(part));
   });
 

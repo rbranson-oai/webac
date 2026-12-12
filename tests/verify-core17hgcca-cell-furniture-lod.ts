@@ -172,6 +172,59 @@ function makeTallPool() {
 }
 
 describe('SceneryInstancePool — the object-distance branch', () => {
+  it('reuses a stationary selection, tracking viewer, settings, overrides and new placements', () => {
+    const { lod, pool } = makeTallPool();
+    const viewer = new THREE.Vector3();
+    pool.addBlock(1, [entryAt(GFX_TREE, 49)]);
+    const select = vi.spyOn(lod, 'levelFor');
+    const check = (level: number) => {
+      pool.updateLod(viewer);
+      expect(pool.levelCensusFor(GFX_TREE)).toEqual({ [level]: 1 });
+    };
+    check(1);
+    for (let i = 0; i < 50; i++) pool.updateLod(viewer.clone());
+    expect(select).toHaveBeenCalledTimes(1);
+    lod.setPrefs({ adaptiveDegradeBias: 1 }); check(0);
+    lod.setPrefs({ adaptiveDegradeBias: 0 }); check(1);
+    lod.setPrefs({ degradeDistance: 30 }); check(0);
+    lod.degradeDistanceShift = false; check(1);
+    lod.forceLevel = 3; check(3);
+    lod.disabled = true; check(0);
+    lod.disabled = false; check(3);
+    lod.forceLevel = -1; check(1);
+    viewer.x = -2; check(2);
+    // A placement can arrive between two setting changes at the same position.
+    lod.forceLevel = 0;
+    pool.addBlock(1, [entryAt(GFX_TREE, 99)]);
+    lod.forceLevel = -1; check(3);
+  });
+
+  it('only republishes affected meshes and only the rows in use', () => {
+    const { lod: settings, pool, inScene } = makeTallPool();
+    // Levels 0 and 1 share a mesh. A moving billboard must not overwrite
+    // the non-billboard row or cause an upload of the unrelated level 2.
+    settings.setChain(GFX_TREE, chain([
+      TREE_CHAIN[0], lod(GFX_TREE, 5, 25, 50, 100), TREE_CHAIN[2], TREE_CHAIN[3],
+    ]));
+    pool.addBlock(1, [entryAt(GFX_TREE, 35), entryAt(GFX_TREE, 10), entryAt(GFX_TREE, 80)]);
+    const viewer = new THREE.Vector3();
+    pool.updateLod(viewer);
+    const shared = [...inScene].find(m => m.count === 2)!;
+    const far = [...inScene].find(m => m.count === 1)!;
+    const farVersion = far.instanceMatrix.version;
+    const before = shared.instanceMatrix.array.slice(0, 32);
+    for (let n = 1; n <= 5; n++) pool.updateLod(viewer.set(0, 0, n));
+    expect(far.instanceMatrix.version).toBe(farVersion);
+    expect(shared.instanceMatrix.array.slice(0, 16)).toEqual(before.slice(0, 16));
+    expect(shared.instanceMatrix.array.slice(16, 32)).not.toEqual(before.slice(16));
+    expect(shared.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 32 }]);
+    pool.updateLod(viewer.set(-20, 0, 0));
+    expect(shared.count).toBe(1);
+    expect(shared.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 16 }]);
+    expect(far.instanceMatrix.version).toBeGreaterThan(farVersion);
+    expect(far.instanceMatrix.array[12]).toBe(35);
+  });
+
   it('beyond object_distance the object origin sets the level; inside it the part sort center does', () => {
     const { lod, pool } = makeTallPool();
     // Startup quirk: object_distance_2dsq = 25 → a 5 m switch.

@@ -15,7 +15,7 @@ import { authoredMaterialCopy, morphTranslucencyToOriginal, drawAllParts } from 
 import { fellowshipUpdateLine, fellowAddedLine, fellowQuitLine, fellowDismissedLine, fellowshipDisbandedLine } from './fellowshipChatLines.js';
 import { defaultChargenSkillClasses, chargenTotalNumSkills } from './chargenSkillDefaults.js';
 import { computeSkillFormula, Heritage, Gender, SkillAdvancementClass, EquipMask, DEFAULT_ATTRIBUTE_CREDITS, Sound, CombatMode, ItemType, COINSTACK_WCID, playerKillerStatusLabel, skillIdLabel, skillAdvancementClassLabel, characterOptionIsSet, CHARACTER_OPTION_BIT_MAP, chatColorFor, shopSellPrice, shopBuyPrice } from '@ac/shared';
-import type { InventoryItem, EquippedItem, SpellDefinition, NameFilterRules, TabooPredicate, MtChatLine, MtChatSpeech } from '@ac/shared';
+import type { InventoryItem, EquippedItem, SpellDefinition, NameFilterRules, TabooPredicate, MtChatLine, MtChatSpeech, PlayerStatMods } from '@ac/shared';
 import { SPELLBOOK_FILTERS_DEFAULT, isSpellbookFilteredOut, spellbookLevelBit, spellbookOrder, spellbookNameOrder, spellbookSchoolBit, toggleSpellbookFilter, spellbookDeleteConfirmText, spellbookFilterOptions, spellbookPageSplit, type SpellbookFilterOptions } from './spellbookFilter.js';
 import { MagicSchool, magicSchoolColor, magicSchoolColorRGBA, LUMINANCE_MIN_LEVEL, getAppropriateName, StartingTown, SPELL_COMPONENT_DID_MAPPER_ID } from '@ac/shared';
 import { contractProgressText, contractTimedText, contractRepeatLeft, type ContractTiming } from '@ac/shared';
@@ -200,8 +200,8 @@ import type { ChessCoord } from './MiniGameChess.js';
 import { MediaType as MiniGameMediaType } from '@ac/dat-parser/file-types/LayoutDesc.js';
 import { RADAR_COMPASS_TOKENS, RADAR_DIAL_RADIUS, RADAR_DIAL_CENTER, computeCompassTokenPositions } from './RadarCompassTokens.js';
 import {
-  RadarBlipShape, blipPixels, selectedPixels, playerMarkerPixels, blipBrightness,
-  scaleBlipColor, blipScreenPosition, nearestBlipUnderMouse, bindRadarClickSelect, radarRangeFor, RADAR_PLAYER_MARKER_CSS,
+  RadarBlipShape, type RadarHit, paintRadarDisc, blipBrightness,
+  projectBlip, nearestBlipUnderMouse, bindRadarClickSelect, radarRangeFor,
 } from './RadarBlips.js';
 import type { CompassTokenKey } from './RadarCompassTokens.js';
 import { targetHealthMeterVisible, toolbarUseButtonDisabled, type SelectionWeenie } from './ToolbarSelection.js';
@@ -306,7 +306,7 @@ import {
   type ViewButtonKey,
 } from './ChargenAppearanceView.js';
 import { mirrorCameraX } from '../scene/WorldMirror.js';
-import { buildCreatureModeScene, renderSceneToCanvas, rendererContextLost } from './CreatureViewRender.js';
+import { buildCreatureModeScene, CreatureViewBuffer, renderSceneToCanvas, rendererContextLost } from './CreatureViewRender.js';
 import { BarberModel, BARBER_STRINGS, type BarberData, type BarberApplyResult } from './BarberModel.js';
 import { BarberPanel, barberPreviewRenderer } from './BarberPanel.js';
 import { PreviewBuildHold } from './PreviewBuildHold.js';
@@ -314,7 +314,7 @@ import { ChargenPrefetcher, chargenAppearanceIds } from '../models/ChargenPrefet
 import { AppearanceManager } from '../models/AppearanceManager.js';
 import {
   buildCreatureModeCamera, examineCameraPosition, threeBoxToAc,
-  EXAMINE_HEADING_DEG, EXAMINE_LIGHT_DIRECTION, EXAMINE_LIGHT_INTENSITY, copyRenderTargetToImageData,
+  EXAMINE_HEADING_DEG, EXAMINE_LIGHT_DIRECTION, EXAMINE_LIGHT_INTENSITY,
 } from './CreatureViewCamera.js';
 import { ChargenViewAnimator, PaperdollPoser, SummaryViewObject, loadChargenDidMapper, resolveChargenAnimationDids } from './ChargenViewAnimation.js';
 import {
@@ -1318,7 +1318,7 @@ export interface PlayerStateLike {
    *  select-to-raise footer's vital costs. Optional so existing test fakes
    *  that pre-date this interface don't have to be touched. */
   vitals?: { getRaises(id: number): number; getExperienceSpent?(id: number): number | undefined };
-  attributes: { getCurrent(id: number): number; getExperienceSpent?(id: number): number | undefined };
+  attributes: { getCurrent(id: number): number; getRaises?(id: number): number; getExperienceSpent?(id: number): number | undefined };
   /** STATS.enchantments-never-populated — ACE CreatureAttribute.Current (the
    *  BUFFED value). Optional so older test fakes stay valid; absent ⇒ base. */
   getAttributeCurrent?(id: number): number;
@@ -1326,8 +1326,11 @@ export interface PlayerStateLike {
   getVitalBaseMax?(id: number): number;
   /** ACE CreatureSkill.Current (buffed) / .Base (unbuffed, with aug base
    *  bonuses). Optional; absent ⇒ skills.getTotal for both. */
-  getSkillCurrent?(id: number, skillTable: Map<number, SkillBase>): number;
-  getSkillBase?(id: number, skillTable: Map<number, SkillBase>): number;
+  getSkillCurrent?(id: number, skillTable: Map<number, SkillBase>, mods?: PlayerStatMods): number;
+  getSkillBase?(id: number, skillTable: Map<number, SkillBase>, mods?: PlayerStatMods): number;
+  /** All rows in a single synchronous refresh share the snapshot of server
+   * modifiers already taken for this key. Without a key, read every row. */
+  readonly skillValuesKey?: { readonly mods: PlayerStatMods };
   skills: {
     getAllSkillIds(): number[];
     getAdvancementClass(id: number): number;
@@ -1511,6 +1514,8 @@ export class GameUI {
   private chargenSummaryObject: SummaryViewObject | null = null;
   /** VISUAL.155 — the cached preview scene (model rebuilt only when appearance changes). */
   private chargenPreviewScene: THREE.Scene | null = null;
+  // The inventory portrait and character creation preview are on separate screens.
+  private readonly portraitBuffer = new CreatureViewBuffer();
   /** CORE.17.k.b.b.a.c — gmCGSummaryPage::m_bNameEntered: the name field has been typed in (the prompt is gone). */
   private chargenNameEntered = false;
   /** RECON.dom-chrome-sweep.b — the chargen page's DatEditFields, released on each re-render. */
@@ -1705,6 +1710,7 @@ export class GameUI {
 
   /** Redraw every open offscreen view (the renderer's context came back). */
   redrawRendererViews(): void {
+    this.portraitBuffer.dispose();
     const step = (label: string, fn: () => void): void => {
       try { fn(); } catch (e) { console.warn(`[GameUI] ${label} redraw after context restore failed`, e); }
     };
@@ -1971,7 +1977,8 @@ export class GameUI {
   private compassTokenEls: Partial<Record<CompassTokenKey, HTMLElement>> = {};
   private lastCompassHeading: number | null = null;
   /** CORE.17.d — blips painted by the last drawRadar (disc px + object), for the hover tooltip. */
-  private radarBlipHits: { x: number; y: number; guid: number; name: string }[] = [];
+  private radarBlipHits: RadarHit[] = [];
+  private radarPaintedSize = 0;
   /** REND.per-frame-allocations — cached #radar-canvas + its 2D context for drawRadar. */
   private radarCanvasEl: HTMLCanvasElement | null = null;
   private radarCtx: CanvasRenderingContext2D | null = null;
@@ -3614,17 +3621,26 @@ export class GameUI {
   statQualityChanged(): void {
     if (!this.statRaiseAwaiting || !this.clientRules.raiseAwaitClearsOnStatUpdate) return;
     this.statRaiseAwaiting = false;
-    if (this.charPanelVisible) this.refreshCharPanel();
+    if (this.charPanelVisible) this.refreshCharPanel('values');
   }
   // Dirty tracking for AC font HUD text
   private lastHealthText = '';
   private lastStaminaText = '';
   private lastManaText = '';
   /** PERF.hud-vitals-per-frame — each vital fill's last clip, each vital text's last values (updateVitalBarDAT). */
-  private readonly vitalClipMemo = new WeakMap<HTMLElement, string>();
+  private readonly vitalClipMemo = new WeakMap<HTMLElement, { fraction: number; right: string }>();
   private readonly vitalTextMemo = new WeakMap<HTMLElement, { cur: number; max: number; text: string }>();
   private lastCoordText = '';
-  private lastTargetKey = '';
+  private lastCoordCell: typeof this.playerMapCell | null = null;
+  private lastCoordsEnabled = false;
+  private hudTextPaint = new WeakMap<HTMLCanvasElement, {
+    text: string; color: string; align: string; font: ACFontRenderer | null; width: number; height: number;
+  }>();
+  private readonly forgetHudText = (event: Event): void => {
+    this.hudTextPaint.delete(event.currentTarget as HTMLCanvasElement);
+  };
+  private lastTargetNameKey: string | null = null;
+  private lastTargetMeterKey = '';
   private lastTargetId = 0;
   /** Timer ending the 0.25 s selection-glow flash (see SELECTION_FLASH_MS). */
   private targetGlowTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3668,6 +3684,7 @@ export class GameUI {
     // character select, a disconnect) ends its pending CharacterCreate, its
     // reply timer and its wait for the login, so none can act on another screen.
     this.uiManager.on('screen-change', (screen: string | undefined) => {
+      this.portraitBuffer.dispose();
       if (screen !== 'character-create') this.endChargenSession();
     });
     // RELEASE.streaming-regression-gate — repaint icons / art that drew while a streamed file was missing.
@@ -4143,20 +4160,28 @@ export class GameUI {
    * heal (a blank glyph sheet rebuilt) redraws the chat logs.
    */
   private adoptUiFontRenderer(previous: ACFontRenderer | null, renderer: ACFontRenderer): void {
+    this.invalidateUiFontPaint();
     (this.layoutRenderer as { setFontRenderer?: (r: ACFontRenderer | null) => void } | null)?.setFontRenderer?.(renderer);
     if (previous && this.chatFontRenderer === previous) {
       this.chatFontRenderer = renderer;
       for (const log of this.chatLogElements()) this.refontChatLog(log);
     }
-    this.watchChatFontHeal(renderer);
+    this.watchFontHeal(renderer);
   }
 
-  private chatHealWatched = new WeakSet<ACFontRenderer>();
-  /** When `renderer` heals while chat draws with it, redraw the chat logs (runs drawn meanwhile took the fallback). */
-  private watchChatFontHeal(renderer: ACFontRenderer): void {
-    if (this.chatHealWatched.has(renderer) || typeof renderer.onHeal !== 'function') return;
-    this.chatHealWatched.add(renderer);
+  /** Rebuilt sheets can have the same font identity and text as the blank draw. */
+  private invalidateUiFontPaint(): void {
+    this.hudTextPaint = new WeakMap();
+    this.lastTargetNameKey = null;
+    this.renderedStats = null;
+  }
+
+  private readonly watchedFonts = new WeakSet<ACFontRenderer>();
+  private watchFontHeal(renderer: ACFontRenderer): void {
+    if (this.watchedFonts.has(renderer) || typeof renderer.onHeal !== 'function') return;
+    this.watchedFonts.add(renderer);
     renderer.onHeal(() => {
+      if (this.fontRenderer === renderer) this.invalidateUiFontPaint();
       if (this.chatRenderer() !== renderer) return;
       for (const log of this.chatLogElements()) this.refontChatLog(log);
     });
@@ -5118,6 +5143,13 @@ export class GameUI {
     }, 1000);
   }
 
+  /** The grid stores the full list index. A sort can move the item before the grid rebuilds. */
+  private inventoryCellItem(cell: HTMLElement): InventoryItem | undefined {
+    const guid = Number(cell.dataset.invGuid);
+    const item = this.inventoryItems[Number(cell.dataset.invSlot)];
+    return item?.id === guid ? item : this.inventoryItems.find(i => i.id === guid);
+  }
+
   /**
    * Re-derive each open-inventory grid cell's cooldown decile overlay
    * (UIElement_UIItem::UpdateCooldownDisplay @ 004e1e20) in place: swap the
@@ -5131,15 +5163,17 @@ export class GameUI {
     if (!panel || !panel.isConnected) return false;
     // webac#25 — the paperdoll's wear slots carry the same overlay.
     for (const cell of panel.querySelectorAll<HTMLElement>('[data-inv-slot], [data-equip-guid]')) {
-      const guid = Number(cell.dataset.invGuid ?? cell.dataset.equipGuid);
-      const item = cell.dataset.invGuid !== undefined
-        ? this.inventoryItems.find((i) => i.id === guid)
-        : this.equippedItems.find((i) => i.id === guid);
+      let item: InventoryItem | EquippedItem | undefined;
+      if (cell.dataset.invGuid !== undefined) item = this.inventoryCellItem(cell);
+      else {
+        const guid = Number(cell.dataset.equipGuid);
+        item = this.equippedItems.find(i => i.id === guid);
+      }
       if (!item) return false;
       const decile = item.cooldownId
         ? cooldownDecile(item.cooldownId, item.cooldownDuration ?? 0, this.activeEnchantments.values(), now)
         : 0;
-      const overlay = [...cell.children].find(c => (c as HTMLElement).dataset.cooldownDecile !== undefined) as HTMLElement | undefined;
+      const overlay = cell.querySelector<HTMLElement>(':scope > [data-cooldown-decile]');
       if (decile <= 0) {
         overlay?.remove();
         continue;
@@ -5435,7 +5469,7 @@ export class GameUI {
         ? this.renderDatTextRuns(runs, ds.acDesc!, maxWidth!)
         : ds.acDesc
         ? this.renderDatText(text, ds.acDesc, parseStateRef(ds.acState), { color: ds.acColor, scale, maxWidth })
-        : this.renderACText(text, ds.acColor || AC_COLORS.goldLight, scale, maxWidth);
+        : this.renderACText(text, ds.acColor || AC_COLORS.goldLight, { scale, maxWidth });
       el.replaceWith(rendered);
     });
   }
@@ -5547,7 +5581,7 @@ export class GameUI {
    */
   private renderDatText(
     text: string, ref: string, stateId?: number,
-    opts: { color?: string; scale?: number; maxWidth?: number; colorIndex?: number; hJustify?: number } = {},
+    opts: { color?: string; scale?: number; maxWidth?: number; colorIndex?: number; hJustify?: number; previous?: Element | null } = {},
   ): HTMLElement {
     text = collapseDatSpaceRuns(text);
     const style = this.datTextStyleFor(ref, stateId);
@@ -5558,7 +5592,14 @@ export class GameUI {
     const color = opts.color || (tableColor !== undefined ? cssFromArgb(tableColor) : style ? cssFromArgb(style.colorArgb) : AC_COLORS.goldLight);
     const outline = style?.outline ? cssFromArgb(style.outlineColorArgb) : undefined;
     // CORE.17.k.b.b.c.c.a — `hJustify` lays a wrapped run's lines out per the desc's p20 (DrawSelf's per-line CalcJustification).
-    const rendered = this.renderACText(text, color, opts.scale ?? 1, opts.maxWidth, renderer, outline, opts.maxWidth ? opts.hJustify : undefined);
+    const rendered = this.renderACText(text, color, {
+      scale: opts.scale ?? 1,
+      maxWidth: opts.maxWidth,
+      renderer,
+      outlineColor: outline,
+      hJustify: opts.maxWidth ? opts.hJustify : undefined,
+      previous: opts.previous,
+    });
     rendered.dataset.acDesc = ref;
     if (stateId !== undefined) rendered.dataset.acState = stateId.toString(16);
     if (style) rendered.dataset.acFont = style.font.toString(16);
@@ -5571,10 +5612,10 @@ export class GameUI {
    * DAT-less boot (no LayoutRenderer desc) the default font in
    * `fallbackColor` rather than renderDatText's gold.
    */
-  private renderDatTextOr(text: string, ref: string, stateId: number | undefined, fallbackColor: string | undefined): HTMLElement {
+  private renderDatTextOr(text: string, ref: string, stateId: number | undefined, fallbackColor: string | undefined, previous?: Element | null): HTMLElement {
     return this.datTextStyleFor(ref, stateId)
-      ? this.renderDatText(text, ref, stateId)
-      : this.renderACText(text, fallbackColor);
+      ? this.renderDatText(text, ref, stateId, { previous })
+      : this.renderACText(text, fallbackColor, { previous });
   }
 
   /**
@@ -5666,13 +5707,15 @@ export class GameUI {
     return this.chatFontRenderer ?? this.fontRenderer;
   }
 
+  private readonly chatBitmaps = new WeakMap<HTMLElement, { font: ACFontRenderer; width: number; reflowAt: number }>();
+
   /**
    * CORE.17.h.g.b — a chat-log text run: drawn with the chat font and stamped
    * with its source so ChangeExistingTextToNewFont (refontChatLogs) can redraw
    * it when the pref changes. Wrapped runs also carry the acWrap* dataset.
    */
   private renderChatText(text: string, color?: string, scale = 1, maxWidth?: number): HTMLElement {
-    const el = this.renderACText(text, color, scale, maxWidth, this.chatRenderer());
+    const el = this.renderACText(text, color, { scale, maxWidth, renderer: 'chat' });
     el.dataset.acFont = 'chat';
     el.dataset.acChatText = text;
     el.dataset.acChatColor = color ?? AC_COLORS.goldLight;
@@ -5690,17 +5733,30 @@ export class GameUI {
    * halo reaches outside it, the way `DrawSelf` draws the halo outside the
    * glyph rects (clipped only by the element's SurfaceWindow).
    */
-  private renderACText(text: string, color?: string, scale = 1, maxWidth?: number, renderer?: ACFontRenderer | null, outlineColor?: string, hJustify?: number): HTMLElement {
+  private renderACText(text: string, color?: string, {
+    scale = 1, maxWidth, renderer, outlineColor, hJustify, previous,
+  }: {
+    scale?: number; maxWidth?: number; renderer?: ACFontRenderer | 'chat' | null;
+    outlineColor?: string; hJustify?: number; previous?: Element | null;
+  } = {}): HTMLElement {
     let el: HTMLElement;
-    const fontRenderer = renderer ?? this.fontRenderer;
+    const fontRenderer = renderer === 'chat' ? this.chatRenderer() : renderer ?? this.fontRenderer;
     if (fontRenderer?.isReady) {
-      const canvas = maxWidth
+      const bitmap = renderer === 'chat' && maxWidth && scale === 1
+        ? fontRenderer.renderChatBitmap?.(text, maxWidth, color ?? AC_COLORS.goldLight) : null;
+      const canvas = bitmap?.canvas ?? (maxWidth
         ? fontRenderer.renderWrappedTextToCanvas(text, maxWidth, color ?? AC_COLORS.goldLight, scale, outlineColor, hJustify)
-        : fontRenderer.renderTextToCanvas(text, color ?? AC_COLORS.goldLight, scale, outlineColor);
+        : fontRenderer.renderTextToCanvas(text, color ?? AC_COLORS.goldLight, scale, outlineColor, previous));
       canvas.style.imageRendering = 'pixelated';
-      canvas.style.width = `${canvas.width}px`;
+      canvas.style.width = `${bitmap ? maxWidth : canvas.width}px`;
       canvas.style.height = `${canvas.height}px`;
       canvas.style.display = 'block';
+      if (bitmap) {
+        // Preserve the full-width flex item without stretching its pixels.
+        canvas.style.objectFit = 'none';
+        canvas.style.objectPosition = 'left top';
+        this.chatBitmaps.set(canvas, { font: fontRenderer, width: canvas.width, reflowAt: bitmap.reflowAt });
+      }
       if (outlineColor) {
         const pad = fontRenderer.outlinePadding;
         canvas.style.marginLeft = `${-pad.x * scale}px`;
@@ -5749,19 +5805,28 @@ export class GameUI {
 
   /**
    * CORE.17.g.b — re-lay out every wrapped text run inside `root` at
-   * `wrapWidth`, replacing each run's node in place (the unwrapped runs —
+   * `wrapWidth`, keeping bitmaps whose line breaks are unchanged (the unwrapped runs —
    * sender prefixes, timestamps — are untouched). Runs already laid out at
    * that width are left alone, mirroring UIElement_Text::ResizeTo @
    * 00467a30, which returns before dirtying when the size did not change.
    * Returns the number of runs re-laid out.
    */
   rewrapACText(root: HTMLElement | null | undefined, wrapWidth: number | undefined): number {
-    if (!root || !(wrapWidth! > 0)) return 0;
+    if (!root || wrapWidth === undefined || !(wrapWidth > 0)) return 0;
     let n = 0;
-    const runs = Array.from(root.querySelectorAll<HTMLElement>('[data-ac-wrap-text]'));
+    // A height-only resize leaves every line at the right width. Filter in
+    // the selector so the browser needn't hand a whole log back to JS.
+    const runs = root.querySelectorAll<HTMLElement>(`[data-ac-wrap-text]:not([data-ac-wrap-width="${wrapWidth}"])`);
     for (const run of runs) {
       if (Number(run.dataset.acWrapWidth) === wrapWidth) continue;
       const isChat = run.dataset.acFont === 'chat';
+      const bitmap = isChat && this.chatBitmaps.get(run);
+      if (bitmap && bitmap.font === this.chatRenderer() && bitmap.width <= wrapWidth && wrapWidth < bitmap.reflowAt) {
+        run.style.width = `${wrapWidth}px`;
+        run.dataset.acWrapWidth = String(wrapWidth);
+        n++;
+        continue;
+      }
       const fresh = isChat
         ? this.renderChatText(
           run.dataset.acWrapText ?? '',
@@ -5769,15 +5834,11 @@ export class GameUI {
           parseFloat(run.dataset.acWrapScale ?? '1') || 1,
           wrapWidth,
         )
-        : this.renderACText(
-          run.dataset.acWrapText ?? '',
-          run.dataset.acWrapColor,
-          parseFloat(run.dataset.acWrapScale ?? '1') || 1,
-          wrapWidth,
-          undefined,
-          undefined,
-          run.dataset.acWrapJustify !== undefined ? Number(run.dataset.acWrapJustify) : undefined,
-        );
+        : this.renderACText(run.dataset.acWrapText ?? '', run.dataset.acWrapColor, {
+          scale: parseFloat(run.dataset.acWrapScale ?? '1') || 1,
+          maxWidth: wrapWidth,
+          hJustify: run.dataset.acWrapJustify !== undefined ? Number(run.dataset.acWrapJustify) : undefined,
+        });
       run.replaceWith(fresh);
       n++;
     }
@@ -5890,7 +5951,7 @@ export class GameUI {
     if (this.chatFontPending || did === null || !renderer) return false;
     this.chatFontDid = did;
     this.chatFontRenderer = renderer;
-    this.watchChatFontHeal(renderer);
+    this.watchFontHeal(renderer);
     for (const log of this.chatLogElements()) this.refontChatLog(log);
     return true;
   }
@@ -5919,17 +5980,25 @@ export class GameUI {
     canvas: HTMLCanvasElement, text: string, color: string,
     align: 'left' | 'center' | 'right' = 'left',
   ): void {
+    // Each persistent HUD canvas has a fixed colour and alignment. If the
+    // sheet is restored after a fallback draw, repaint even unchanged text.
+    const font = this.fontRenderer?.isReady ? this.fontRenderer : null;
+    const last = this.hudTextPaint.get(canvas);
+    if (last && last.text === text && last.font === font && last.color === color && last.align === align
+      && last.width === canvas.width && last.height === canvas.height) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    if (!last) canvas.addEventListener('contextrestored', this.forgetHudText, { once: true });
+    this.hudTextPaint.set(canvas, { text, color, align, font, width: canvas.width, height: canvas.height });
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (this.fontRenderer?.isReady) {
-      const layout = this.fontRenderer.layoutText(text);
+    if (font) {
+      const width = align === 'left' ? 0 : font.measureText(text);
       const x = align === 'center'
-        ? Math.max(0, Math.floor((canvas.width - layout.width) / 2))
+        ? Math.max(0, Math.floor((canvas.width - width) / 2))
         : align === 'right'
-          ? Math.max(0, canvas.width - layout.width)
+          ? Math.max(0, canvas.width - width)
           : 0;
-      this.fontRenderer.renderToCanvas(ctx, text, x, 0, color);
+      font.renderToCanvas(ctx, text, x, 0, color);
     } else {
       ctx.font = '11px monospace';
       ctx.fillStyle = color;
@@ -6922,8 +6991,12 @@ export class GameUI {
       });
       // CORE.17.k.b.b — the same default state carries p33: black halo. The
       // font is the base element 0x2100003f:0x10000377's p26, 0x40000001.
-      row.appendChild(this.renderACText(item.text, SPEW_TEXT_COLOR, 1, SPEW_BOX_WIDTH,
-        this.loadFontRenderer(SPEW_TEXT_FONT_DID), SPEW_TEXT_OUTLINE_COLOR, 1));
+      row.appendChild(this.renderACText(item.text, SPEW_TEXT_COLOR, {
+        maxWidth: SPEW_BOX_WIDTH,
+        renderer: this.loadFontRenderer(SPEW_TEXT_FONT_DID),
+        outlineColor: SPEW_TEXT_OUTLINE_COLOR,
+        hJustify: 1,
+      }));
       box.appendChild(row);
     }
   }
@@ -8482,7 +8555,7 @@ export class GameUI {
     const text = this.chargenTooltipText(el);
     if (!frame || !text) return;
     const renderer = this.loadFontRenderer(TOOLTIP_FONT);
-    const run = this.renderACText(text, cssFromArgb(TOOLTIP_TEXT_COLOR_ARGB), 1, tooltipWrapWidth(), renderer);
+    const run = this.renderACText(text, cssFromArgb(TOOLTIP_TEXT_COLOR_ARGB), { maxWidth: tooltipWrapWidth(), renderer });
     run.dataset.acFont = TOOLTIP_FONT.toString(16);
     let textW: number; let textH: number;
     if (run instanceof HTMLCanvasElement && renderer) {
@@ -9285,7 +9358,7 @@ export class GameUI {
     camera.position.set(cam.position[0], cam.position[1], cam.position[2]);
     camera.lookAt(cam.target[0], cam.target[1], cam.target[2]);
     camera.updateProjectionMatrix();
-    renderSceneToCanvas(renderer, scene, camera, canvas);
+    renderSceneToCanvas(renderer, scene, camera, canvas, this.portraitBuffer);
   }
 
   /**
@@ -12186,6 +12259,7 @@ export class GameUI {
     this.lastStaminaText = '';
     this.lastManaText = '';
     this.lastCoordText = '';
+    this.lastCoordCell = null;
 
     // ── Vitals cluster (top-center) + indicator strip (top-left) — CORE.5.b ──
     this.renderVitalsCluster();
@@ -12245,6 +12319,7 @@ export class GameUI {
     radarCanvas.id = 'radar-canvas';
     radarCanvas.width = radarSize;
     radarCanvas.height = radarSize;
+    radarCanvas.addEventListener('contextrestored', () => { this.radarPaintedSize = 0; });
     Object.assign(radarCanvas.style, {
       width: `${radarSize}px`, height: `${radarSize}px`,
       position: 'absolute', left: '0px', top: '0px',
@@ -13191,6 +13266,8 @@ export class GameUI {
     // panel was display:none with no target, leaving a black hole in the
     // toolbar). Selection adds the green glow, centered name, and the
     // heart health meter; renderHUDDynamic's target block drives them.
+    this.lastTargetNameKey = null;
+    this.lastTargetMeterKey = '';
     this.targetPanel = document.createElement('div');
     Object.assign(this.targetPanel.style, {
       position: 'absolute', left: '78px', top: '27px', width: '140px', height: '31px',
@@ -13619,6 +13696,7 @@ export class GameUI {
       canvas = document.getElementById('radar-canvas') as HTMLCanvasElement | null;
       this.radarCanvasEl = canvas;
       this.radarCtx = canvas ? canvas.getContext('2d') : null;
+      this.radarPaintedSize = 0;
     }
     if (!canvas) return;
     const ctx = this.radarCtx;
@@ -13631,8 +13709,6 @@ export class GameUI {
     const cx = RADAR_DIAL_CENTER.x;
     const cy = RADAR_DIAL_CENTER.y;
     const radius = RADAR_DIAL_RADIUS;
-
-    ctx.clearRect(0, 0, size, size);
 
     // CORE.17.d — retail blips are a handful of single pixels per object
     // (gmRadarUI::DrawBlip @ 004d8a30 → DrawCross / DrawX / DrawHollow /
@@ -13648,38 +13724,39 @@ export class GameUI {
     // hud.radarDots.
     const radarRange = radarRangeFor(this.hud.isIndoors);
     const selectedGuid = this.hud.selectedTargetGuid;
-    // Hit records are reused frame to frame (onRadarMouseMove reads them).
+    // Hit testing always sees the latest GUIDs and names, even when no pixel
+    // changed. Compare in draw order because overlapping blips can swap.
     const hits = this.radarBlipHits;
     let nHits = 0;
+    let repaint = this.radarPaintedSize !== size;
 
-    const paint = (pixels: readonly (readonly [number, number])[], color: string) => {
-      ctx.fillStyle = color;
-      for (const [px, py] of pixels) ctx.fillRect(px, py, 1, 1);
-    };
-
+    const heading = this.hud.headingDegrees * Math.PI / 180;
+    const cosH = Math.cos(-heading);
+    const sinH = Math.sin(-heading);
     for (const dot of this.hud.radarDots) {
-      const pos = blipScreenPosition(dot.dx, dot.dz, this.hud.headingDegrees, radarRange, radius, cx, cy);
+      const pos = projectBlip(dot.dx, dot.dz, cosH, sinH, radarRange, radius, cx, cy);
       if (!pos) continue;
       // DrawObjects: 1.0 within 5 units of the player's height, else 0.65
       // (DrawBlip multiplies r/g/b, alpha untouched).
-      const color = scaleBlipColor(dot.color, blipBrightness(dot.dy ?? 0));
-      paint(blipPixels(dot.shape ?? RadarBlipShape.Default, pos.x, pos.y), color);
-      // DrawBlip: `param_6 = object == ACCWeenieObject::selectedID` →
-      // DrawSelected — a 7x7 open-cornered box in the blip's own color.
-      if (dot.guid === selectedGuid && selectedGuid !== 0) {
-        paint(selectedPixels(pos.x, pos.y), color);
+      const brightness = blipBrightness(dot.dy ?? 0);
+      const shape = dot.shape ?? RadarBlipShape.Default;
+      const selected = dot.guid === selectedGuid && selectedGuid !== 0;
+      const h = hits[nHits];
+      if (!h) {
+        hits[nHits] = { x: pos.x, y: pos.y, guid: dot.guid, name: dot.name ?? '', color: dot.color, brightness, shape, selected };
+        repaint = true;
+      } else {
+        if (h.x !== pos.x || h.y !== pos.y || h.color !== dot.color || h.brightness !== brightness
+          || h.shape !== shape || h.selected !== selected) repaint = true;
+        h.x = pos.x; h.y = pos.y; h.guid = dot.guid; h.name = dot.name ?? '';
+        h.color = dot.color; h.brightness = brightness; h.shape = shape; h.selected = selected;
       }
-      let h = hits[nHits];
-      if (!h) { h = { x: 0, y: 0, guid: 0, name: '' }; hits[nHits] = h; }
-      h.x = pos.x; h.y = pos.y; h.guid = dot.guid; h.name = dot.name ?? '';
       nHits++;
     }
+    if (!repaint && nHits === hits.length) return;
     hits.length = nHits;
-
-    // Player marker — gmRadarUI::DrawChildren @ 004d9720 paints, after
-    // DrawObjects, the dial center pixel + DrawEdges + (cx±2,cy) (cx,cy±2)
-    // in RGBAColor_RadarBrightGreen: a nine-pixel plus, five wide.
-    paint(playerMarkerPixels(cx, cy), RADAR_PLAYER_MARKER_CSS);
+    paintRadarDisc(ctx, size, cx, cy, hits);
+    this.radarPaintedSize = size;
   }
 
   /**
@@ -13908,17 +13985,21 @@ export class GameUI {
     const showCoords = this.optionsSettings.showCoordinatesByTheRadar !== false && this.eraSupports('radarCoordinates');
     if (this.coordCanvas) {
       const cell = this.playerMapCell;
-      const readout = radarCoordinateReadout(cell.x, cell.y, cell.outside, showCoords);
-      this.coordCanvas.style.display = readout.visible ? '' : 'none';
-      if (readout.text !== null && readout.text !== this.lastCoordText) {
-        this.lastCoordText = readout.text;
-        this.renderACTextToCanvas(this.coordCanvas, readout.text, AC_COLORS.white, 'center');
+      // setPlayerMapCell replaces the object on a cell or indoor transition.
+      if (cell !== this.lastCoordCell || showCoords !== this.lastCoordsEnabled) {
+        this.lastCoordCell = cell;
+        this.lastCoordsEnabled = showCoords;
+        const readout = radarCoordinateReadout(cell.x, cell.y, cell.outside, showCoords);
+        this.coordCanvas.style.display = readout.visible ? '' : 'none';
+        if (readout.text !== null) this.lastCoordText = readout.text;
       }
+      if (showCoords && cell.outside) this.renderACTextToCanvas(this.coordCanvas, this.lastCoordText, AC_COLORS.white, 'center');
     }
 
     // Debug overlay — AC bitmap font
     if (this.debugOverlay) {
-      this.debugOverlay.style.display = this.hud.showDebug ? 'block' : 'none';
+      const display = this.hud.showDebug ? 'block' : 'none';
+      if (this.debugOverlay.style.display !== display) this.debugOverlay.style.display = display;
     }
     if (this.fpsCanvas && this.hud.showDebug) {
       this.renderACTextToCanvas(this.fpsCanvas, `FPS: ${this.hud.fps}`, AC_COLORS.textMed);
@@ -14006,9 +14087,11 @@ export class GameUI {
         // a player, a pet or an ObjectIsAttackable object, so a vendor, the
         // Loom or a door never gets a heart — just the glow and the name.
         const hasHealth = targetHealthMeterVisible(this.hud.target);
-        const targetKey = `${this.hud.target.name}|${this.hud.target.pluralName ?? ''}|${this.hud.target.healthFraction.toFixed(2)}|${stackSize}|${this.hud.target.isCoin ? this.hud.coinValue : ''}|${hasMana ? (manaFraction as number).toFixed(2) : ''}|${hasHealth ? 1 : 0}`;
-        if (targetKey !== this.lastTargetKey) {
-          this.lastTargetKey = targetKey;
+        const t = this.hud.target;
+        const nameKey = `${t.name}|${t.pluralName ?? ''}|${stackSize}|${t.isCoin ? this.hud.coinValue : ''}`;
+        const nameChanged = nameKey !== this.lastTargetNameKey;
+        if (nameChanged) {
+          this.lastTargetNameKey = nameKey;
           // Name in white — UIElement_Text engine default; both retail
           // reference screenshots (rawg_01 "Obsidian Golem",
           // reddit-shutdown "Model #02000001") show a white name here.
@@ -14016,7 +14099,6 @@ export class GameUI {
           // "%d %hs (of %d)" (of the player's total CoinValue) — format
           // strings at 0x7b4738 / 0x7b4748, pushed in
           // HandleSelectionChanged @ 004bf380.
-          const t = this.hud.target;
           // CORE.10.e — %hs = GetObjectName(NAME_APPROPRIATE, 0): a stack
           // of >=2 uses the wire PluralName when sent, else the singular.
           const tName = getAppropriateName(t.name, t.pluralName, stackSize);
@@ -14033,34 +14115,41 @@ export class GameUI {
           const nameStyle = this.datTextStyleFor(nameRef, nameState);
           this.targetNameHost.style.justifyContent = !nameStyle || nameStyle.hJustify === 1
             ? 'center' : nameStyle.hJustify === 3 || nameStyle.hJustify === 5 ? 'flex-end' : 'flex-start';
-          this.targetNameHost.replaceChildren(this.renderDatTextOr(label, nameRef, nameState, AC_COLORS.white));
+          this.targetNameHost.replaceChildren(this.renderDatTextOr(label, nameRef, nameState, AC_COLORS.white, this.targetNameHost.firstElementChild));
+          const glowMode = isStack ? 'stack' : 'single';
+          if (this.targetGlow.dataset.mode !== glowMode) {
+            this.targetGlow.dataset.mode = glowMode;
+            Object.assign(this.targetGlow.style, this.texBgStyle(isStack ? 0x06004cf4 : 0x06001937, 'transparent'));
+            this.targetGlow.style.backgroundSize = '100% 100%';
+          }
+          if (this.targetStackEntryWrap) {
+            const shown = isStack ? 'block' : 'none';
+            if (this.targetStackEntryWrap.style.display !== shown) {
+              this.targetStackEntryWrap.style.display = shown;
+              // Hidden, the box has no width to justify against: lay the text
+              // out again now that it has one.
+              if (isStack) this.targetStackEntryField?.refresh();
+            }
+          }
+          if (this.targetStackSlider) this.targetStackSlider.style.display = isStack ? 'block' : 'none';
+        }
+        // Preserve the existing hundredth-of-a-bar refresh threshold. A new
+        // health or mana reading alone only affects the fills and visibility.
+        const meterKey = `${t.healthFraction.toFixed(2)}|${hasMana ? manaFraction.toFixed(2) : ''}|${hasHealth ? 1 : 0}`;
+        if (nameChanged || meterKey !== this.lastTargetMeterKey) {
+          this.lastTargetMeterKey = meterKey;
           const frac = hasHealth ? Math.max(0, Math.min(1, t.healthFraction)) : 0;
           this.targetMeterClip.style.width = `${Math.round(frac * 140)}px`;
           if (hasMana) {
-            const manaFrac = Math.max(0, Math.min(1, manaFraction as number));
+            const manaFrac = Math.max(0, Math.min(1, manaFraction));
             this.targetManaMeterClip.style.width = `${Math.round(manaFrac * 140)}px`;
           }
+          this.targetMeter.style.display = hasHealth ? 'block' : 'none';
+          this.targetManaMeter.style.display = hasMana ? 'block' : 'none';
         }
-        const glowMode = isStack ? 'stack' : 'single';
-        if (this.targetGlow.dataset.mode !== glowMode) {
-          this.targetGlow.dataset.mode = glowMode;
-          Object.assign(this.targetGlow.style, this.texBgStyle(isStack ? 0x06004cf4 : 0x06001937, 'transparent'));
-          this.targetGlow.style.backgroundSize = '100% 100%';
-        }
-        this.targetMeter.style.display = hasHealth ? 'block' : 'none';
-        this.targetManaMeter.style.display = hasMana ? 'block' : 'none';
-        if (this.targetStackEntryWrap) {
-          const shown = isStack ? 'block' : 'none';
-          if (this.targetStackEntryWrap.style.display !== shown) {
-            this.targetStackEntryWrap.style.display = shown;
-            // Hidden, the box has no width to justify against: lay the text
-            // out again now that it has one.
-            if (isStack) this.targetStackEntryField?.refresh();
-          }
-        }
-        if (this.targetStackSlider) this.targetStackSlider.style.display = isStack ? 'block' : 'none';
-      } else {
-        this.lastTargetKey = '';
+      } else if (this.lastTargetNameKey !== '') {
+        this.lastTargetNameKey = '';
+        this.lastTargetMeterKey = '';
         this.lastTargetId = 0;
         if (this.targetGlowTimer) { clearTimeout(this.targetGlowTimer); this.targetGlowTimer = null; }
         this.toolbarSplitSize = 1;
@@ -14277,20 +14366,23 @@ export class GameUI {
     // the clip and the text are written / formatted only when they change
     // (three toLocaleString pairs and three style writes a frame were ~2 % of
     // a 10x-throttled academy frame).
-    if (fillEl) {
+    const clip = fillEl && this.vitalClipMemo.get(fillEl);
+    if (fillEl && clip?.fraction !== state.fraction) {
       const rightClip = ((1 - state.fraction) * 100).toFixed(1);
-      if (this.vitalClipMemo.get(fillEl) !== rightClip) {
-        this.vitalClipMemo.set(fillEl, rightClip);
+      if (clip?.right !== rightClip) {
         fillEl.style.clipPath = `inset(0 ${rightClip}% 0 0)`;
       }
+      if (clip) { clip.fraction = state.fraction; clip.right = rightClip; }
+      else this.vitalClipMemo.set(fillEl, { fraction: state.fraction, right: rightClip });
     }
     // Render text overlay
+    if (!textEl) return '';
     const curN = Math.floor(state.current), maxN = Math.floor(state.max);
-    const memo = textEl ? this.vitalTextMemo.get(textEl) : undefined;
+    const memo = this.vitalTextMemo.get(textEl);
     if (memo && memo.cur === curN && memo.max === maxN && memo.text === lastText) return lastText;
     const text = `${curN.toLocaleString()}/${maxN.toLocaleString()}`;
-    if (textEl) this.vitalTextMemo.set(textEl, { cur: curN, max: maxN, text });
-    if (textEl && text !== lastText && this.vitalsHandle) {
+    this.vitalTextMemo.set(textEl, { cur: curN, max: maxN, text });
+    if (text !== lastText && this.vitalsHandle) {
       // CORE.17.k.b.b.c.a — the vitals value texts (0x2100003f:0x10000376
       // base) draw their desc's own p27 (white); no caller colour.
       this.vitalsHandle.setText(textEl.dataset.elementId ? parseInt(textEl.dataset.elementId, 16) : 0, text);
@@ -14481,9 +14573,9 @@ export class GameUI {
     // lines no longer display in the main log.
     if (this.mainChatTypeVisible(type)) {
       const wasAtBottom = this.chatWasAtBottom();
-      this.chatMessages.appendChild(makeLine(this.chatMessages));
+      const msg = this.chatMessages.appendChild(makeLine(this.chatMessages));
       this.maybeScrollChatToBottom(wasAtBottom);
-      trimChatLog(this.chatMessages, this.clientRules.world.chatHistory);
+      trimChatLog(this.chatMessages, this.clientRules.world.chatHistory, msg);
     }
     // CORE.3.c — also route into any floating chat window whose text-type
     // filter carries this message's type bit.
@@ -14586,7 +14678,7 @@ export class GameUI {
       // long sessions). The era's cap (EraWorldRules.chatHistory): end of
       // retail past 10000 glyphs keeps the last ~7500 (TruncateChatLog
       // @ 004f4290); 1999 keeps 300 lines, trimming to 200.
-      trimChatLog(this.chatMessages, this.clientRules.world.chatHistory);
+      trimChatLog(this.chatMessages, this.clientRules.world.chatHistory, msg);
       this.maybeScrollChatToBottom(wasAtBottom);
     }
     // FAITHFUL.270 — emit sniffer line for /logging dump (no-op if unsubscribed).
@@ -14701,6 +14793,7 @@ export class GameUI {
     if (show) {
       this.renderInventoryPanel();
     } else {
+      this.portraitBuffer.dispose();
       if (this.inventoryPanelHandle) {
         this.inventoryPanelHandle.close();
         this.inventoryPanelHandle = null;
@@ -15100,7 +15193,7 @@ export class GameUI {
   ): void {
     const playerModel = this.uiHost?.playerModel;
     const renderer = this.uiHost?.renderer;
-    if (!playerModel || !renderer) return;
+    if (!playerModel || !renderer || rendererContextLost(renderer)) return;
 
     // Clone the player model so we can position it independently.
     // CORE.17.m — retail (gmPaperDollUI::RedressCreature @ 004a3bc0) clones
@@ -15184,54 +15277,21 @@ export class GameUI {
     scene.add(directional);
     scene.add(directional.target);
 
-    // Render to a target
-    const renderTarget = new THREE.WebGLRenderTarget(width * 2, height * 2, {
-      format: THREE.RGBAFormat,
-    });
-
-    // Save current state and render
-    const currentTarget = renderer.getRenderTarget();
-    const currentClear = renderer.getClearAlpha();
-    renderer.setClearAlpha(0);
-    renderer.setRenderTarget(renderTarget);
-    renderer.clear();
-    renderer.render(scene, camera);
-    renderer.setRenderTarget(currentTarget);
-    renderer.setClearAlpha(currentClear);
-    // PERF.ui-view-program-relink — the doll's material copies are disposed
-    // below, and three.js destroys a program with its last material: every
-    // equip change relinked the doll's programs. Held, they are found again
-    // by key on the next redraw.
-    this.uiHost?.retainPrograms?.();
-
-    // A lost context draws and reads nothing: keep the portrait already
-    // showing (redrawRendererViews repaints it when the context returns).
-    if (rendererContextLost(renderer)) {
-      renderTarget.dispose();
+    // Keep the two-times supersampled portrait and reuse its canvas through
+    // selection flashes. A failed draw leaves the last good portrait alone.
+    const previous = container.querySelector<HTMLCanvasElement>(':scope > canvas[data-paperdoll-portrait]');
+    const canvas = previous ?? document.createElement('canvas');
+    if (canvas.width !== width * 2) canvas.width = width * 2;
+    if (canvas.height !== height * 2) canvas.height = height * 2;
+    try {
+      if (!renderSceneToCanvas(renderer, scene, camera, canvas, this.portraitBuffer)) return;
+      // Keep the programs linked across redraws before disposing their last materials.
+      this.uiHost?.retainPrograms?.();
+    } finally {
       scene.remove(clone);
       for (const m of dollMaterials) m.dispose();
-      return;
     }
-    // Read pixels into a canvas
-    const pixels = new Uint8Array(width * 2 * height * 2 * 4);
-    renderer.readRenderTargetPixels(renderTarget, 0, 0, width * 2, height * 2, pixels);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width * 2;
-    canvas.height = height * 2;
-    const ctx = canvas.getContext('2d')!;
-    const imageData = ctx.createImageData(width * 2, height * 2);
-
-    // WebGL pixels are bottom-up and LINEAR (VISUAL.paperdoll-doll-dark —
-    // no output sRGB encode on a render target): flip + encode.
-    copyRenderTargetToImageData(pixels, width * 2, height * 2, imageData.data);
-    ctx.putImageData(imageData, 0, 0);
-
-    // CORE.17.m — no 2D re-centering: retail places the figure with the
-    // camera alone (the 0.12 m lateral offset puts it left of centre, under
-    // the drag band 0x100001d6 centred at x=101 of 224). VISUAL.42's
-    // mass-centroid shift is superseded by the retail camera.
-    // Display at 1x CSS size
+    if (previous) return;
     Object.assign(canvas.style, {
       position: 'absolute', left: '0', top: '0',
       width: `${width}px`, height: `${height}px`,
@@ -15240,14 +15300,7 @@ export class GameUI {
     });
     // A re-render (the part blink) replaces the previous frame in place.
     canvas.dataset.paperdollPortrait = '';
-    const previous = container.querySelector(':scope > canvas[data-paperdoll-portrait]');
-    if (previous) previous.replaceWith(canvas);
-    else container.appendChild(canvas);
-
-    // Cleanup
-    renderTarget.dispose();
-    scene.remove(clone);
-    for (const m of dollMaterials) m.dispose();
+    container.appendChild(canvas);
   }
 
   /**
@@ -16048,8 +16101,8 @@ export class GameUI {
           const log = finalLogEl;
           const dist = log.scrollHeight - log.scrollTop - log.clientHeight;
           const wasAtBottom = dist < GameUI.SCROLL_STICK_THRESHOLD_PX;
-          log.appendChild(this.buildSystemChatLine(text, color));
-          trimChatLog(log, this.clientRules.world.chatHistory);
+          const msg = log.appendChild(this.buildSystemChatLine(text, color));
+          trimChatLog(log, this.clientRules.world.chatHistory, msg);
           if (wasAtBottom) log.scrollTop = log.scrollHeight;
         },
       });
@@ -16309,8 +16362,8 @@ export class GameUI {
     const log = inst.logEl;
     const dist = log.scrollHeight - log.scrollTop - log.clientHeight;
     const wasAtBottom = dist < GameUI.SCROLL_STICK_THRESHOLD_PX;
-    log.appendChild(makeLine(log));
-    trimChatLog(log, this.clientRules.world.chatHistory);
+    const msg = log.appendChild(makeLine(log));
+    trimChatLog(log, this.clientRules.world.chatHistory, msg);
     if (wasAtBottom) {
       log.scrollTop = log.scrollHeight;
     } else if (inst.indicatorEl) {
@@ -16486,7 +16539,7 @@ export class GameUI {
    * 0x10000445). Read order puts it over the icon, the waiting ghost
    * 0x10000349 and the shortcut tag 0x1000034a. Replaces any badge on `cell`.
    */
-  private applyItemSellStateBadge(cell: HTMLElement, selling: boolean): void {
+  private applyItemSellStateBadge(cell: HTMLElement, selling: boolean, before: Element | null = null): void {
     cell.querySelector(':scope > [data-sell-state]')?.remove();
     if (!selling) return;
     const badge = document.createElement('div');
@@ -16496,7 +16549,7 @@ export class GameUI {
       ...this.texBgStyle(ITEM_SELL_STATE_MEDIA, 'transparent'),
       backgroundSize: '32px 32px', backgroundRepeat: 'no-repeat', imageRendering: 'pixelated',
     });
-    cell.appendChild(badge);
+    cell.insertBefore(badge, before);
   }
 
   /**
@@ -16765,6 +16818,7 @@ export class GameUI {
       closeButtonId: 0x100001d2,
       onClose: () => {
         this.inventoryVisible = false;
+        this.portraitBuffer.dispose();
         this.inventoryPanelHandle = null;
         this.inventoryPanel = null;
         this.inventoryBurdenReadout = null;
@@ -16794,6 +16848,11 @@ export class GameUI {
     // push of 0x7aca50 at 004a6bee) → m_titleText 0x100001d3; the DAT
     // default is a "..." placeholder. 'Inventory' is the pre-login fallback.
     handle.setText(0x100001d3, inventoryPanelTitle(this.inventoryOwnerName));
+
+    // The grid, equipment slots and pack column all show the same trade and sell lists.
+    const inTradeGuids = this.tradeStateGuids();
+    const sellingGuids = this.sellStateGuids();
+    this.lastSellState = sellingGuids;
 
     // ── Paperdoll area: element 0x100001cd at (0,23) 224x214 ──
     // VISUAL.166/.143 — slot geometry rebuilt from the REAL EoL paperdoll
@@ -16910,8 +16969,8 @@ export class GameUI {
           this.appendItemUseMeters(slotEl, equipped, 32);
           this.applyItemShortcutTag(slotEl, equipped.id);
           this.applyItemWaitingGhost(slotEl, equipped.id);
-          this.applyItemSellStateBadge(slotEl, this.sellStateGuids().has(equipped.id));
-          this.applyItemTradeStateOverlay(slotEl, this.tradeStateGuids().has(equipped.id));
+          this.applyItemSellStateBadge(slotEl, sellingGuids.has(equipped.id));
+          this.applyItemTradeStateOverlay(slotEl, inTradeGuids.has(equipped.id));
         }
         // Empty slots show as empty dark squares (no letter abbreviations — matches reference)
 
@@ -17285,9 +17344,9 @@ export class GameUI {
           this.applyItemWaitingGhost(inset, packItem.id);
           // An empty side pack listed on the sell list (gmVendorUI::AddItem
           // SetSellState(1)s a container with no contents).
-          this.applyItemSellStateBadge(inset, this.sellStateGuids().has(packItem.id));
+          this.applyItemSellStateBadge(inset, sellingGuids.has(packItem.id));
           // A traded / salvage-queued empty side pack: its column UIItem shows the overlay too.
-          this.applyItemTradeStateOverlay(inset, this.tradeStateGuids().has(packItem.id));
+          this.applyItemTradeStateOverlay(inset, inTradeGuids.has(packItem.id));
         }
         if (hasPack) {
           // UIElement_ItemList::ListenToElementMessage @ 004e4d50, message 7
@@ -17506,19 +17565,6 @@ export class GameUI {
           display: 'grid', gridTemplateColumns: 'repeat(6, 32px)',
         });
 
-        // FAITHFUL.544 — Build a Set of guids currently on the trade table
-        // so the per-cell render can flag in-trade items. ACE Player_Trade.cs
-        // ItemsInTradeWindow is the server's source of truth; our local
-        // mirror lives in tradeData.yourItems (extended with `guid` field in
-        // FAITHFUL.535). Player_Use.cs:126,132,190 + Player_Inventory.cs
-        // (10 sites) reject any inventory action on an in-trade item with
-        // WeenieError.TradeItemBeingTraded (.540 surfaced the chat text);
-        // adding a visual cue prevents the user from trying actions that
-        // will silently reject.
-        const inTradeGuids = this.tradeStateGuids();
-        // The sell-state badge (Icon_SellState 0x10000437) on queued sell items.
-        const sellingGuids = this.sellStateGuids();
-
         // Fill the visible grid area with empty tiles beyond the occupied
         // items; AC packs show their empty capacity as recessed slots.
         // UIElement_ItemList::UpdateEmptySlots — the visible list area is
@@ -17677,7 +17723,7 @@ export class GameUI {
           // BUG.ammo-merge-swaps-first — the in-place refreshes find the cell's object by its id: the list can re-sort before the grid rebuilds.
           cell.dataset.invGuid = `${item.id}`;
           // BUG.ac1999-eor-ui-values — the era's hover text (1999: the help bar's name line + hint).
-          this.tagHudTooltip(cell, itemHoverText({ ...item, selling: this.sellStateGuids().has(item.id) }, 'pack', this.clientRules.itemHoverText));
+          this.tagHudTooltip(cell, itemHoverText({ ...item, selling: isSelling }, 'pack', this.clientRules.itemHoverText));
 
           cell.draggable = true;
           cell.addEventListener('dragstart', (e) => {
@@ -17797,14 +17843,36 @@ export class GameUI {
     return new Set(this.vendorVisible ? this.vendorData.sellList.map((e) => e.guid) : []);
   }
 
-  /** Repaint the pack grid, pack column and paperdoll when the sell-state set changed (SetSellState → ItemAttributesChanged). */
+  private lastSellState = new Set<number>();
+
+  /** SetSellState changes badges and the 1999 pack hint, leaving the live paperdoll and grid intact. */
   private syncSellStateBadges(): void {
-    const key = [...this.sellStateGuids()].sort((a, b) => a - b).join(',');
-    if (key === this.lastSellStateKey) return;
-    this.lastSellStateKey = key;
-    if (this.inventoryVisible && (this.inventoryPanel || this.inventoryPanelHandle)) this.renderInventoryPanel();
+    const next = this.sellStateGuids();
+    const previous = this.lastSellState;
+    if (previous.size === next.size && [...next].every(guid => previous.has(guid))) return;
+    this.lastSellState = next;
+    if (!this.inventoryVisible) return;
+    const panel = this.inventoryPanelHandle?.root ?? this.inventoryPanel;
+    if (!panel?.isConnected) {
+      if (panel || this.inventoryPanelHandle) this.renderInventoryPanel();
+      return;
+    }
+    for (const cell of panel.querySelectorAll<HTMLElement>('[data-ac-sel-guid]')) {
+      const guid = Number(cell.dataset.acSelGuid);
+      const selling = next.has(guid);
+      if (selling === previous.has(guid)) continue;
+      if (cell.dataset.invSlot !== undefined && this.clientRules.itemHoverText) {
+        const item = this.inventoryCellItem(cell);
+        if (!item) return this.renderInventoryPanel();
+        this.tagHudTooltip(cell, itemHoverText({ ...item, selling }, 'pack', this.clientRules.itemHoverText));
+      }
+      // Keep the same paint order when adding the badge after the other layers.
+      const above = cell.dataset.invSlot !== undefined
+        ? ':scope > [data-cooldown-decile], :scope > [data-structure-bar]'
+        : ':scope > [data-slot-state="trade"]';
+      this.applyItemSellStateBadge(cell, selling, selling ? cell.querySelector(above + ', :scope > [data-ac-drag-accept]') : null);
+    }
   }
-  private lastSellStateKey = '';
 
   /** A new drag began: no source kind yet (the source's own dragstart sets one). */
   private resetDragSourceState(): void {
@@ -20588,7 +20656,7 @@ export class GameUI {
     m.pct = pct;
     m.row.dataset.chargePct = String(pct);
     m.fill.style.width = `${Math.round(Math.max(0, Math.min(1, pct / 100)) * m.trackW)}px`;
-    m.value.replaceChildren(this.renderDatTextOr(`${pct}%`, SPELLBAR_NAME_TEXT_REF, undefined, AC_COLORS.white));
+    m.value.replaceChildren(this.renderDatTextOr(`${pct}%`, SPELLBAR_NAME_TEXT_REF, undefined, AC_COLORS.white, m.value.firstElementChild));
   }
 
   /**
@@ -21579,6 +21647,7 @@ export class GameUI {
         this.charPanelHandle = null;
       }
       this.charPanel = null;
+      this.renderedStats = null;
       this.panelsWindowFrameHandle = null;
       this.sweepDatScrollbarBindings();
     }
@@ -21632,9 +21701,9 @@ export class GameUI {
   }
 
   /** Refresh the character panel (re-render if open). Called after XP spending. */
-  refreshCharPanel(): void {
+  refreshCharPanel(change: 'all' | 'values' = 'all'): void {
     if (this.charPanelVisible && this.charPanel) {
-      this.renderCharPanel();
+      this.renderCharPanel(change);
     }
   }
 
@@ -21648,7 +21717,7 @@ export class GameUI {
    */
   refreshVitalsPanel(state: PlayerStateLike, levelXpTable?: bigint[]): void {
     this.syncFromPlayerState(state, levelXpTable);
-    this.refreshCharPanel();
+    this.refreshCharPanel('values');
   }
 
   // FAITHFUL.471 — `setCharacterInfo` removed. It was a defined-but-
@@ -21678,12 +21747,13 @@ export class GameUI {
   /**
    * BUG.skill-select-scrolls-to-top — retail's stat lists are persistent
    * UIElement_ListBoxes: selecting a row (or a stat update) re-colours rows
-   * in place and never moves the scroll. Ours rebuilds the panel, so carry
-   * every scrolled viewport's offset (keyed by tab + DAT element id) across
-   * the rebuild; a tab switch starts at the top.
+   * in place and never moves the scroll. If a layout or grouping change
+   * requires a rebuild, carry the offsets across it. A tab switch starts
+   * at the top.
    */
-  private renderCharPanel(): void {
+  private renderCharPanel(change: 'all' | 'values' = 'all'): void {
     if (this.pressGuard.defer(this.charPanel, () => this.renderCharPanel())) return;
+    if (change === 'values' && this.updateRenderedStats()) return;
     const tab = this.charPanelTab;
     // Key by the element-id PATH: the three tab panes inherit the same list
     // template, so a bare id (0x1000023d) names a hidden pane's list too.
@@ -21714,6 +21784,118 @@ export class GameUI {
 
   private charPanelRenderedTab: 'attributes' | 'skills' | 'titles' | null = null;
 
+  // Compare with what the panel actually shows. The frame loop may already
+  // have synced a new character snapshot between two server messages.
+  private renderedStats: {
+    inputs: unknown[]; info: GameUI['charInfo']; selected: string | null; awaiting: boolean;
+  } | null = null;
+
+  /** Changes that require rebuilding the list or its controls, even on a progress update. */
+  private statPageInputs(): unknown[] {
+    const c = this.charInfo;
+    return [
+      c.name, this.charHeritageLine(), c.pkStatus, c.level, this.skillTable,
+      this.levelXpTable, this.xpCostTables, this.lastVitaeMultiplier, this.statLineMode, this.clientRules,
+    ];
+  }
+
+  private statRowSelection(kind: 'attributes' | 'skills'): string | null {
+    if (kind === 'skills') return this.selectedSkillId == null ? null : `skill:${this.selectedSkillId}`;
+    const sel = this.selectedStatRow;
+    return sel ? `${sel.kind === 'attribute' ? 'attr' : 'vital'}:${sel.id}` : null;
+  }
+
+  private updateRenderedStats(): boolean {
+    const handle = this.charPanelHandle;
+    if (!handle || this.charPanelRenderedTab !== this.charPanelTab) return false;
+    if (this.charPanelTab === 'titles') return true;
+    const prev = this.renderedStats;
+    if (!prev) return false;
+    const inputs = this.statPageInputs();
+    if (inputs.length !== prev.inputs.length || inputs.some((v, i) => v !== prev.inputs[i])) return false;
+    const kind = this.charPanelTab;
+    const body = handle.elements.get(GameUI.CHAR_PANEL_TAB_PANES[kind]);
+    if (!body) return false;
+
+    const c = this.charInfo, old = prev.info;
+    const selected = this.statRowSelection(kind);
+    let footerChanged = selected !== prev.selected || this.statRaiseAwaiting !== prev.awaiting
+      || c.unassignedXp !== old.unassignedXp || c.skillCredits !== old.skillCredits;
+    if (kind === 'attributes') {
+      const change = this.updateAttributeRows(body, old);
+      if (change === 'rebuild') return false;
+      footerChanged ||= change === 'footer';
+    } else if (c.skills !== old.skills) {
+      if (!this.updateSkillRows(body, old.skills)) return false;
+      footerChanged ||= selected !== null;
+    }
+    if (footerChanged && !this.renderStatPaneFooter(body, kind, true)) return false;
+    if (selected !== prev.selected) {
+      for (const key of [prev.selected, selected]) {
+        if (!key) continue;
+        const row = body.querySelector<HTMLElement>(`[data-stat-row="${key}"]`);
+        if (!row) return false;
+        this.paintStatSelection(row, key === selected);
+      }
+    }
+    if (c.availableLuminance !== old.availableLuminance || c.maximumLuminance !== old.maximumLuminance) {
+      this.renderStatLuminance(body);
+    }
+    if (c.totalXp !== old.totalXp || c.xpToNextLevel !== old.xpToNextLevel) this.renderStatExperience(body);
+    prev.info = c;
+    prev.selected = selected;
+    prev.awaiting = this.statRaiseAwaiting;
+    return true;
+  }
+
+  private updateSkillRows(body: HTMLElement, old: GameUI['charInfo']['skills']): boolean {
+    const skills = this.charInfo.skills;
+    if (old.length !== skills.length) return false;
+    for (let i = 0; i < skills.length; i++) {
+      const skill = skills[i], was = old[i];
+      // Training and specialization move rows between groups and may add or
+      // remove a banner. Let the normal layout and scroll restoration handle it.
+      if (skill.id !== was.id || skill.name !== was.name || skill.status !== was.status) return false;
+      if (skill.effective === was.effective && skill.base === was.base) continue;
+      const cell = body.querySelector(`[data-stat-row="skill:${skill.id}"]`)?.lastElementChild;
+      if (!cell) return false;
+      const value = this.skillRowValue(skill, cell.firstElementChild);
+      if (value !== cell.firstElementChild) cell.replaceChildren(value);
+    }
+    return true;
+  }
+
+  /** A partial raise changes the price even when its displayed value is unchanged. */
+  private updateAttributeRows(body: HTMLElement, old: GameUI['charInfo']): 'done' | 'footer' | 'rebuild' {
+    const sel = this.selectedStatRow;
+    // A 1999 InfoBox also shows enchantments that round to a zero bonus.
+    const classic = this.statLineMode === 'ac1999';
+    let footer = classic && !!sel && this.charInfo.skills !== old.skills;
+    for (const [key, id] of GameUI.ATTR_ROWS) {
+      const a = this.charInfo.attributes[key], was = old.attributes[key];
+      if (!a || !was) return 'rebuild';
+      const changed = a.base !== was.base || a.buffed !== was.buffed;
+      if (sel?.kind === 'attribute' && sel.id === id && (changed || a.raises !== was.raises || a.xp !== was.xp)) footer = true;
+      if (!changed) continue;
+      const cell = body.querySelector(`[data-stat-row="attr:${id}"]`)?.lastElementChild;
+      if (!cell) return 'rebuild';
+      const value = this.attributeRowValue(a, cell.firstElementChild);
+      if (value !== cell.firstElementChild) cell.replaceChildren(value);
+    }
+    for (const [key, id] of Object.entries(GameUI.VITAL_WIRE_IDS)) {
+      const v = this.charInfo.vitals[key], was = old.vitals[key];
+      if (!v || !was) return 'rebuild';
+      if (sel?.kind === 'vital' && sel.id === id && (v.max !== was.max || v.raises !== was.raises || v.xp !== was.xp
+        || (classic && (v.current !== was.current || v.baseMax !== was.baseMax)))) footer = true;
+      if (v.current === was.current && v.max === was.max) continue;
+      const value = body.querySelector(`[data-stat-row="vital:${id}"]`)?.lastElementChild;
+      if (!value) return 'rebuild';
+      const label = this.statRowText(`${v.current}/${v.max}`, STAT_ROW_VALUE_REF, 0, AC_COLORS.white, value);
+      if (value !== label) value.replaceWith(label);
+    }
+    return footer ? 'footer' : 'done';
+  }
+
   /**
    * An enchantment (not vitae, not a cooldown) touches stat (statType bit, key):
    * the 1999 InfoBox::SetBase's " (+0)" test (statLineRuns1999).
@@ -21729,6 +21911,7 @@ export class GameUI {
   }
 
   private renderCharPanelFresh(): void {
+    this.renderedStats = null;
     // Clean up previous render
     if (this.charPanelHandle) {
       this.charPanelHandle.close();
@@ -21770,6 +21953,7 @@ export class GameUI {
         this.charPanelVisible = false;
         this.charPanelHandle = null;
         this.charPanel = null;
+        this.renderedStats = null;
         this.panelsWindowFrameHandle = null;
         this.sweepDatScrollbarBindings();
         this.setPanelsWindowPanel(CHARACTER_PANEL, false);
@@ -21883,6 +22067,10 @@ export class GameUI {
       this.renderTitlesPaneNative(activeContentEl);
     } else {
       this.renderStatPaneNative(activeContentEl, this.charPanelTab);
+      this.renderedStats = {
+        inputs: this.statPageInputs(), info: this.charInfo,
+        selected: this.statRowSelection(this.charPanelTab), awaiting: this.statRaiseAwaiting,
+      };
     }
   }
 
@@ -21968,18 +22156,7 @@ export class GameUI {
     return title ? `${base} ${title}` : base;
   }
 
-  private renderStatPaneNative(body: HTMLElement, kind: 'attributes' | 'skills'): void {
-    // The inherited page-bg child 0x10000226 (0x21000045:0x1000022f media)
-    // is the same 0x06004cc2 scrim the panels window fill already paints
-    // under the whole panel, and retail's nested scrims do not compound
-    // (VISUAL.char-panel-body-too-bright, measured in clearCharPanelPage's
-    // doc) — so it adds nothing here.
-    const pageBg = this.datChild(body, 0x10000226);
-    if (pageBg) pageBg.style.backgroundImage = 'none';
-
-    this.setDatLabel(body, 0x10000231, this.charInfo.name, { justify: 'center' });
-    this.setDatLabel(body, 0x10000232, this.charHeritageLine(), { justify: 'center' });
-    this.setDatLabel(body, 0x10000233, this.charInfo.pkStatus, { justify: 'center' });
+  private renderStatLuminance(body: HTMLElement): void {
     // CORE.6.b — luminance rows 0x100005c5 (label, (0,52) 110x18) /
     // 0x100005c6 (value, (110,52) 120x18). Per
     // gmStatManagementUI::UpdateExperience @ 004f0a70: cleared when
@@ -22006,6 +22183,9 @@ export class GameUI {
       if (lumLabelEl) lumLabelEl.style.display = 'none';
       if (lumValueEl) lumValueEl.style.display = 'none';
     }
+  }
+
+  private renderStatExperience(body: HTMLElement): void {
     this.setDatLabel(body, 0x10000234, this.clientText(this.clientRules.statFooterText.totalXp), { justify: 'near', margin: 5 });
     this.setDatLabel(body, 0x10000235, this.charInfo.totalXp.toLocaleString(), { justify: 'far', margin: 5 });
 
@@ -22026,6 +22206,22 @@ export class GameUI {
       this.setDatLabel(meter, 0x10000238,
         GameUI.xpToLevelText(this.charInfo.xpToNextLevel), { justify: 'far', margin: 5 });
     }
+  }
+
+  private renderStatPaneNative(body: HTMLElement, kind: 'attributes' | 'skills'): void {
+    // The inherited page-bg child 0x10000226 (0x21000045:0x1000022f media)
+    // is the same 0x06004cc2 scrim the panels window fill already paints
+    // under the whole panel, and retail's nested scrims do not compound
+    // (VISUAL.char-panel-body-too-bright, measured in clearCharPanelPage's
+    // doc) — so it adds nothing here.
+    const pageBg = this.datChild(body, 0x10000226);
+    if (pageBg) pageBg.style.backgroundImage = 'none';
+
+    this.setDatLabel(body, 0x10000231, this.charInfo.name, { justify: 'center' });
+    this.setDatLabel(body, 0x10000232, this.charHeritageLine(), { justify: 'center' });
+    this.setDatLabel(body, 0x10000233, this.charInfo.pkStatus, { justify: 'center' });
+    this.renderStatLuminance(body);
+    this.renderStatExperience(body);
 
     const paneLayout = kind === 'attributes' ? 0x2100002c : 0x2100002d;
     // "Character\nLevel" label renders its DAT string's two lines stacked.
@@ -22454,8 +22650,10 @@ export class GameUI {
     if (cost > credits) return { ok: false, message: `training ${skill.name} costs ${cost} skill credits; you have ${credits}` };
     if (!this.raiseCallbacks.onTrainSkill) return { ok: false, message: 'not in the world' };
     this.raiseCallbacks.onTrainSkill(skill.id, cost);
+    this.renderedStats = null;
     // Optimistic, like agentRaise: the server's PrivateUpdateSkill / AvailableSkillCredits overwrite it.
     this.charInfo.skillCredits -= cost;
+    this.skillRowsKey = undefined;
     skill.status = 'Trained';
     return { ok: true, message: `trained ${skill.name} (${cost} skill credit${cost === 1 ? '' : 's'}; ${credits - cost} left)`, name: skill.name, cost };
   }
@@ -22474,6 +22672,7 @@ export class GameUI {
       : cost > avail ? { ok: false, message: `raising ${label} costs ${cost.toLocaleString()} XP; you have ${avail.toLocaleString()} unassigned` } : null;
     // Optimistic bookkeeping so a "raise 5 times" prices each step; the server's updates overwrite it.
     const raised = (name: string, from: number | undefined, cost: number) => {
+      this.renderedStats = null;
       this.charInfo.unassignedXp -= cost;
       return from === undefined
         ? { ok: true, message: `raised ${name} one rank (${cost.toLocaleString()} XP)`, name, cost }
@@ -22521,6 +22720,7 @@ export class GameUI {
     const partFilled = GameUI.skillPartFilled(table, skill.raises, skill.pp) > 0;
     this.raiseCallbacks.onRaiseSkill?.(skill.id, cost1);
     const from = skill.base;
+    this.skillRowsKey = undefined;
     skill.pp = (skill.pp ?? table?.[skill.raises] ?? 0) + cost1;
     skill.raises++;
     skill.base++;
@@ -22752,7 +22952,7 @@ export class GameUI {
    * statRaiseAwaiting (retail m_bAwaitingRaise) renders both disabled until
    * the server ack refreshes the pools.
    */
-  private renderStatPaneFooter(body: HTMLElement, kind: 'attributes' | 'skills'): void {
+  private renderStatPaneFooter(body: HTMLElement, kind: 'attributes' | 'skills', updateOnly = false): boolean {
     const model = this.statFooterModel(kind);
 
     // BUG.ac1999-skill-xp-bar — a model with a meter fill uses the DAT's meter footer 0x10000247
@@ -22761,11 +22961,14 @@ export class GameUI {
     // one it stays hidden (end of retail never sets that state).
     const meterFooter = this.datChild(body, 0x10000247);
     const useMeter = model?.meterFraction !== undefined && meterFooter !== null;
-    if (meterFooter) meterFooter.style.display = useMeter ? 'block' : 'none';
     const promptFooter = this.datChild(body, 0x10000240);
     const buttonOnlyFooter = this.datChild(body, 0x10000241);
-    if (useMeter && buttonOnlyFooter) buttonOnlyFooter.style.display = 'none';
     const buttonFooter = useMeter ? meterFooter : buttonOnlyFooter;
+    // A different footer needs a fresh layout. Otherwise the hidden
+    // template would retain the previous selection's labels and actions.
+    if (updateOnly && (model ? buttonFooter : promptFooter)?.style.display !== 'block') return false;
+    if (meterFooter) meterFooter.style.display = useMeter ? 'block' : 'none';
+    if (useMeter && buttonOnlyFooter) buttonOnlyFooter.style.display = 'none';
     if (useMeter && meterFooter) {
       const fill = this.datChild(this.datChild(meterFooter, 0x10000247) ?? meterFooter, 0x2);
       if (fill) fill.style.width = `${((model?.meterFraction ?? 0) * 100).toFixed(2)}%`;
@@ -22773,7 +22976,7 @@ export class GameUI {
 
     if (!model) {
       if (buttonFooter) buttonFooter.style.display = 'none';
-      if (!promptFooter) return;
+      if (!promptFooter) return false;
       promptFooter.style.display = 'block';
       const FT = this.clientRules.statFooterText;
       const prompt = this.clientText(kind === 'attributes' ? FT.attributePrompt : FT.skillPrompt);
@@ -22807,11 +23010,11 @@ export class GameUI {
         promptFooter.appendChild(mkRow(creditsLabel, `${this.charInfo.skillCredits}`));
         promptFooter.appendChild(mkRow(unassignedLabel, this.charInfo.unassignedXp.toLocaleString()));
       }
-      return;
+      return true;
     }
 
     if (promptFooter) promptFooter.style.display = 'none';
-    if (!buttonFooter) return;
+    if (!buttonFooter) return false;
     buttonFooter.style.display = 'block';
     buttonFooter.style.position = 'relative';
     // CORE.17.k.b.b.c.c — the footer's OWN DAT children when the resolved
@@ -22839,7 +23042,7 @@ export class GameUI {
       // DisplaySelectionFooter_Untrained @ 0049b350 SetVisible(0)s the +10.
       this.bindDatRaiseButton(buttonFooter, 0x100005eb, model.raise10Visible, model.raise10Enabled, () => model.onRaise10());
       this.bindDatRaiseButton(buttonFooter, 0x10000246, true, model.raiseEnabled, () => model.onRaise());
-      return;
+      return true;
     }
     // Template children absent (a hand scaffold) — build the same boxes at
     // the DAT child geometry (0x21000045 footer 0x10000241 subtree).
@@ -22897,7 +23100,7 @@ export class GameUI {
           // click also drops the button to state 13 immediately).
           this.statRaiseAwaiting = true;
           onClick();
-          this.renderCharPanel();
+          this.renderCharPanel('values');
         });
       }
     };
@@ -22908,6 +23111,7 @@ export class GameUI {
     mkRaiseBtn(0x10000246, 26, 0x06004cb6, 0x06004cb7, model.raiseEnabled,
       model.line1Label === this.clientText(this.clientRules.statFooterText.creditsToTrain) ? 'Train this skill' : 'Raise once',
       () => model.onRaise());
+    return true;
   }
 
   /**
@@ -22953,6 +23157,7 @@ export class GameUI {
     slotsToggle.appendChild(slotsLabel);
     slotsToggle.addEventListener('click', () => {
       this.inventorySlotsView = !this.inventorySlotsView;
+      if (this.inventorySlotsView) this.portraitBuffer.dispose();
       this.renderInventoryPanel();
     });
     paperdollEl.appendChild(slotsToggle);
@@ -22997,7 +23202,7 @@ export class GameUI {
       // also drops the button to state 13 immediately).
       this.statRaiseAwaiting = true;
       onClick();
-      this.renderCharPanel();
+      this.renderCharPanel('values');
     } : null;
     if (btn.dataset.acRaiseBound !== '1') {
       btn.dataset.acRaiseBound = '1';
@@ -23043,8 +23248,16 @@ export class GameUI {
   }
 
   /** A stat-row text drawn as its template desc draws it (entry `colorIndex` of its p27); `fallback` without the DAT. */
-  private statRowText(text: string, ref: string, colorIndex: number, fallback: string): HTMLElement {
-    return this.datTextStyleFor(ref) ? this.renderDatText(text, ref, undefined, { colorIndex }) : this.renderACText(text, fallback);
+  private statRowText(text: string, ref: string, colorIndex: number, fallback: string, previous?: Element | null): HTMLElement {
+    return this.datTextStyleFor(ref)
+      ? this.renderDatText(text, ref, undefined, { colorIndex, previous })
+      : this.renderACText(text, fallback, { previous });
+  }
+
+  private paintStatSelection(row: HTMLElement, selected: boolean): void {
+    const url = selected ? this.getTexURL(0x06000f93) : null;
+    if (url) Object.assign(row.style, { backgroundImage: `url(${url})`, backgroundSize: '100% 100%', backgroundRepeat: 'no-repeat' });
+    else row.style.background = selected ? goldAlpha(0.25) : '';
   }
 
   /**
@@ -23076,18 +23289,13 @@ export class GameUI {
     // set via SetMediaState(6/1). The whole 282x20 row is the click target
     // (UIElement_ListBox::GetItemUnderMouse in gmStatManagementUI::
     // ListenToElementMessage @ 004efbe0 msg 0x1c).
-    const rowBg = sel?.selected ? this.getTexURL(0x06000f93) : null;
     Object.assign(row.style, {
       height: '20px', marginRight: '18px', flexShrink: '0',
       display: 'flex', alignItems: 'center', justifyContent: 'space-between',
       boxSizing: 'border-box', paddingRight: '5px',
-      ...(rowBg
-        ? { backgroundImage: `url(${rowBg})`, backgroundSize: '100% 100%', backgroundRepeat: 'no-repeat' }
-        : sel?.selected
-          ? { background: goldAlpha(0.25) }
-          : {}),
     });
     if (sel) {
+      if (sel.selected) this.paintStatSelection(row, true);
       row.style.cursor = 'pointer';
       row.addEventListener('click', sel.onSelect);
       // Stable hook for the capture/verification harness (row text is
@@ -23114,12 +23322,21 @@ export class GameUI {
     strength: 1, endurance: 2, quickness: 3, coordination: 4, focus: 5, self: 6,
   };
 
+  private static readonly ATTR_ROWS = Object.entries(GameUI.ATTR_WIRE_IDS);
+
   /** CORE.7 — vital wire ids per ACE PropertyAttribute2nd (GameActionRaiseVital
    *  reads the u32 as PropertyAttribute2nd): MaxHealth=1, MaxStamina=3,
    *  MaxMana=5 — NOT the internal VitalId (1/2/3). */
   private static readonly VITAL_WIRE_IDS: Record<string, number> = {
     health: 1, stamina: 3, mana: 5,
   };
+
+  private attributeRowValue(data: { buffed: number; base: number }, previous?: Element | null): HTMLElement {
+    // Entry 0 / 1 / 2 of 0x1000012b's p27 colour table.
+    const tone = data.buffed > data.base ? 1 : data.buffed < data.base ? 2 : 0;
+    return this.statRowText(`${data.buffed}`, STAT_ROW_VALUE_REF, tone,
+      [AC_COLORS.white, AC_COLORS.socialOnlineGreen, AC_COLORS.squelchTypeAccount][tone], previous);
+  }
 
   /** Render primary attributes (Str/End/Coord/Quick/Focus/Self) into a container. */
   private renderAttributesOnly(container: HTMLElement): void {
@@ -23134,10 +23351,7 @@ export class GameUI {
       // not "base (buffed)".
       const valContainer = document.createElement('div');
       Object.assign(valContainer.style, { display: 'flex', gap: '4px', alignItems: 'center' });
-      // Entry 0 / 1 / 2 of 0x1000012b's p27 colour table.
-      const tone = data.buffed > data.base ? 1 : data.buffed < data.base ? 2 : 0;
-      valContainer.appendChild(this.statRowText(`${data.buffed}`, STAT_ROW_VALUE_REF, tone,
-        [AC_COLORS.white, AC_COLORS.socialOnlineGreen, AC_COLORS.squelchTypeAccount][tone]));
+      valContainer.appendChild(this.attributeRowValue(data));
 
       // CORE.7 — no per-row '+' affordance: retail raises via row-select +
       // footer raise buttons (gmAttributeUI::UpdateSelection @ 0049dee0 →
@@ -23160,7 +23374,7 @@ export class GameUI {
           selected: this.selectedStatRow?.kind === 'attribute' && this.selectedStatRow.id === attrId,
           onSelect: () => {
             this.selectedStatRow = { kind: 'attribute', id: attrId };
-            this.renderCharPanel();
+            this.renderCharPanel('values');
           },
         },
       ));
@@ -23218,7 +23432,7 @@ export class GameUI {
           selected: this.selectedStatRow?.kind === 'vital' && this.selectedStatRow.id === vitalId,
           onSelect: () => {
             this.selectedStatRow = { kind: 'vital', id: vitalId };
-            this.renderCharPanel();
+            this.renderCharPanel('values');
           },
         },
       ));
@@ -23293,7 +23507,15 @@ export class GameUI {
     };
   }
 
-  /** Render the skills tab content. */
+  private skillRowValue(skill: GameUI['charInfo']['skills'][number], previous?: Element | null): HTMLElement {
+    // BUG.skill-values-red-under-vitae — SkillInfoRegion::Update @ 004f1ae0
+    // prints one number, green unless something
+    // other than vitae lowered it. The DAT's p27 entries are 1 and 2.
+    const lowered = skillRowTone(skill.effective, skill.base, this.lastVitaeMultiplier) === 'lowered';
+    return this.statRowText(`${skill.effective}`, STAT_ROW_VALUE_REF, lowered ? 2 : 1,
+      lowered ? argbToCss(FOOTER_TITLE_COLORS[2]) : GameUI.skillValueColor(), previous);
+  }
+
   private renderSkillsTab(container: HTMLElement): void {
     if (this.charInfo.skills.length === 0) {
       container.appendChild(this.renderACText('No skills data', AC_COLORS.textDim));
@@ -23368,13 +23590,7 @@ export class GameUI {
 
         const valEl = document.createElement('div');
         Object.assign(valEl.style, { display: 'flex', gap: '3px', alignItems: 'center' });
-        // BUG.skill-values-red-under-vitae — SkillInfoRegion::Update @ 004f1ae0:
-        // ONE number ("%d"), green unless something OTHER than vitae lowered
-        // it (then red). The old "(base)" suffix was invented.
-        const lowered = skillRowTone(skill.effective, skill.base, this.lastVitaeMultiplier) === 'lowered';
-        // 0x1000012b's p27: entry 1 bright green, entry 2 red (lowered).
-        valEl.appendChild(this.statRowText(`${skill.effective}`, STAT_ROW_VALUE_REF, lowered ? 2 : 1,
-          lowered ? argbToCss(FOOTER_TITLE_COLORS[2]) : GameUI.skillValueColor()));
+        valEl.appendChild(this.skillRowValue(skill));
 
         // CORE.7 — the interim inline 'Train'/'+' buttons (GAP.76) are
         // replaced by the retail select-to-raise flow: every row (all four
@@ -23394,7 +23610,7 @@ export class GameUI {
           selected: this.selectedSkillId === skillId,
           onSelect: () => {
             this.selectedSkillId = skillId;
-            this.renderCharPanel();
+            this.renderCharPanel('values');
           },
         }));
       }
@@ -23732,7 +23948,7 @@ export class GameUI {
       const dtRef = descRef(0x21000026, 0x100001eb);
       const dtStyled = this.datTextStyleFor(dtRef) !== null;
       for (const line of [date, time]) {
-        dtBlock.appendChild(dtStyled ? this.renderDatText(line, dtRef) : this.renderACText(line, AC_COLORS.black, 0.9));
+        dtBlock.appendChild(dtStyled ? this.renderDatText(line, dtRef) : this.renderACText(line, AC_COLORS.black, { scale: 0.9 }));
       }
     };
     renderLoreTime();
@@ -23970,7 +24186,7 @@ export class GameUI {
       if (player.text) {
         this.mapCoordsText.appendChild(style
           ? this.renderDatText(player.text, ref)
-          : this.renderACText(player.text, AC_COLORS.black, 0.9));
+          : this.renderACText(player.text, AC_COLORS.black, { scale: 0.9 }));
       }
     }
     if (this.mapHouseIcon) {
@@ -24772,14 +24988,14 @@ export class GameUI {
     const WRAP_W = 262;
     const lines = buildCharacterInfoReport(this.characterInfoSource(), this.characterInfoMode);
     if (lines.length === 0) {
-      content.appendChild(this.renderACText('No character information available.', AC_COLORS.textDim, 1, WRAP_W));
+      content.appendChild(this.renderACText('No character information available.', AC_COLORS.textDim, { maxWidth: WRAP_W }));
     } else {
       for (const line of lines) {
         // A report line may itself contain newlines (e.g. the innate-
         // attribute block); render each sub-line as its own wrapped row.
         for (const sub of line.split('\n')) {
           const row = document.createElement('div');
-          row.appendChild(this.renderACText(sub.length ? sub : ' ', AC_COLORS.textLight, 1, WRAP_W));
+          row.appendChild(this.renderACText(sub.length ? sub : ' ', AC_COLORS.textLight, { maxWidth: WRAP_W }));
           content.appendChild(row);
         }
       }
@@ -25699,7 +25915,7 @@ export class GameUI {
   /** Retail parts for AutomationPanel (see its AutomationKit). */
   private automationKit(): AutomationKit {
     return {
-      text: (text, o = {}) => this.renderACText(text, o.color ?? AC_COLORS.white, 1, o.maxWidth),
+      text: (text, o = {}) => this.renderACText(text, o.color ?? AC_COLORS.white, { maxWidth: o.maxWidth }),
       button: (label, onClick, o = {}) => {
         const w = o.width ?? Math.max(64, Math.ceil((this.fontRenderer?.isReady ? this.fontRenderer.measureText(label) : label.length * 7) + 30));
         // 0x21000040:0x10000618 (the EoL blue 3-slice) or 0x100002cd (maroon).
@@ -27540,8 +27756,8 @@ export class GameUI {
     const text = this.optionsSettings.displaySpellDurations === false || !this.eraSupports('spellDurations') ? '' : formatEffectDuration(remaining);
     if (host.dataset.effectsDuration === text && (host.childElementCount > 0 || !text)) return;
     host.dataset.effectsDuration = text;
-    host.replaceChildren();
-    if (text) host.appendChild(this.renderDatText(text, EFFECTS_VALUE_REF));
+    if (text) host.replaceChildren(this.renderDatText(text, EFFECTS_VALUE_REF, undefined, { previous: host.firstElementChild }));
+    else host.replaceChildren();
   }
 
   /** gmEffectsUI::UpdateDurations @ 004b7bb0 — the 1 s tick of every visible window's rows. */
@@ -27816,7 +28032,8 @@ export class GameUI {
   ): HTMLElement | null {
     const el = this.datChild(scope, id);
     if (!el) return null;
-    el.querySelector(':scope > .layout-text')?.remove();
+    const old = el.querySelector(':scope > .layout-text');
+    old?.remove();
     const wrap = document.createElement('div');
     wrap.className = 'layout-text';
     const justify = opts.justify ?? 'near';
@@ -27849,11 +28066,13 @@ export class GameUI {
       el.appendChild(wrap);
       return el;
     }
-    for (const run of runs) {
+    const priorRuns = old ? Array.from(old.children) : [];
+    for (const [index, run] of runs.entries()) {
+      const previous = priorRuns[index];
       // Outside a rendered layout the DAT default p27 (white) applies.
       wrap.appendChild(ref
-        ? this.renderDatText(run.text, ref, opts.state, run.colorIndex !== undefined ? { colorIndex: run.colorIndex } : {})
-        : this.renderACText(run.text, AC_COLORS.white));
+        ? this.renderDatText(run.text, ref, opts.state, { colorIndex: run.colorIndex, previous })
+        : this.renderACText(run.text, AC_COLORS.white, { previous }));
     }
     el.appendChild(wrap);
     return el;
@@ -27884,7 +28103,7 @@ export class GameUI {
     }, (t) => renderer.measureText(t));
     const color = cssFromArgb(style.colorTable[run.colorIndex ?? 0] ?? style.colorArgb);
     return layout.lines.map((line) => {
-      const c = this.renderACText(line.text, color, 1, undefined, renderer);
+      const c = this.renderACText(line.text, color, { renderer });
       Object.assign(c.style, { position: 'absolute', left: `${line.x}px`, top: `${line.y}px` });
       c.dataset.acLine = line.text;
       return c;
@@ -30796,7 +31015,7 @@ export class GameUI {
       );
       cell.dataset.acLines = String(layout.lines.length);
       for (const line of layout.lines) {
-        const run = this.renderACText(line.text, color, 1, undefined, renderer);
+        const run = this.renderACText(line.text, color, { renderer });
         Object.assign(run.style, { position: 'absolute', left: `${line.x}px`, top: `${line.y}px`, flexShrink: '0' });
         run.dataset.acLine = line.text;
         cell.appendChild(run);
@@ -31377,9 +31596,7 @@ export class GameUI {
     // CORE.17.h.g.d — the UIOption_Checkbox label 0x21000044:0x1000032b
     // draws font 0x40000002 in 0xffffffff (OPTIONS_TEXT_STYLES.label).
     row.appendChild(this.renderACText(
-      label, argbToCssHex(OPTIONS_TEXT_STYLES.label.colorArgb), 1, undefined,
-      this.loadFontRenderer(OPTIONS_TEXT_STYLES.label.font),
-    ));
+      label, argbToCssHex(OPTIONS_TEXT_STYLES.label.colorArgb), { renderer: this.loadFontRenderer(OPTIONS_TEXT_STYLES.label.font) }));
     row.addEventListener('click', () => {
       this.optionsSettings[key] = !this.optionsSettings[key];
       this.saveOptionsSettings(); // FAITHFUL.432
@@ -33623,7 +33840,7 @@ export class GameUI {
       this.applyItemTradeStateOverlay(cell, item.guid !== undefined && tradeGuids.has(item.guid));
       if (sel && showSelectedQty && (item.stackSize ?? 0) >= 1) {
         // CORE.17.k.b.b — 0x100004f5 (0x2100003f:0x10000377 chain) carries p33: black halo.
-        const qty = this.renderACText(`${item.stackSize}`, AC_COLORS.white, 1, undefined, undefined, DEFAULT_TEXT_OUTLINE_CSS);
+        const qty = this.renderACText(`${item.stackSize}`, AC_COLORS.white, { outlineColor: DEFAULT_TEXT_OUTLINE_CSS });
         Object.assign(qty.style, { position: 'absolute', right: '3px', bottom: '0', zIndex: '4' });
         cell.appendChild(qty);
       }
@@ -34655,8 +34872,7 @@ export class GameUI {
       });
       wrap.appendChild(resolved
         ? this.renderDatText(label, ref, state)
-        : this.renderACText(label, GameUI.TEXT_BTN_FALLBACK_COLORS[state] ?? AC_COLORS.textBtnNormal,
-          1, undefined, undefined, AC_COLORS.textBtnOutline));
+        : this.renderACText(label, GameUI.TEXT_BTN_FALLBACK_COLORS[state] ?? AC_COLORS.textBtnNormal, { outlineColor: AC_COLORS.textBtnOutline }));
       btn.appendChild(wrap);
       btn.dataset.acState = state.toString(16);
     };
@@ -35578,8 +35794,7 @@ export class GameUI {
     if (!panel || !panel.isConnected) return false;
     const inTradeGuids = this.tradeStateGuids();
     for (const cell of panel.querySelectorAll<HTMLElement>('[data-inv-slot]')) {
-      const guid = Number(cell.dataset.invGuid);
-      const item = this.inventoryItems.find((i) => i.id === guid);
+      const item = this.inventoryCellItem(cell);
       if (!item) return false;
       const isInTrade = inTradeGuids.has(item.id);
       const isSelected = item.id === this.containerSelectedGuid();
@@ -36479,7 +36694,7 @@ export class GameUI {
         const t = line.text.length ? line.text : ' ';
         row.appendChild(style
           ? this.renderDatText(t, ref, undefined, { colorIndex: line.color, maxWidth: wrapW })
-          : this.renderACText(t, GameUI.argbCss(APPRAISAL_COLOR_ARGB[line.color]), 1, wrapW));
+          : this.renderACText(t, GameUI.argbCss(APPRAISAL_COLOR_ARGB[line.color]), { maxWidth: wrapW }));
         content.appendChild(row);
       }
       bodyEl.appendChild(viewport);
@@ -36606,7 +36821,7 @@ export class GameUI {
     viewport.appendChild(content);
     for (const line of lines) {
       const row = document.createElement('div');
-      row.appendChild(this.renderACText(line.text.length ? line.text : ' ', line.color, 1, wrapW));
+      row.appendChild(this.renderACText(line.text.length ? line.text : ' ', line.color, { maxWidth: wrapW }));
       content.appendChild(row);
     }
     bodyEl.appendChild(viewport);
@@ -37083,58 +37298,16 @@ export class GameUI {
   /*  Sync From PlayerState                                             */
   /* ================================================================ */
 
-  /** Update character info panel data from a PlayerState. */
-  syncFromPlayerState(state: PlayerStateLike, levelXpTable?: bigint[]): void {
-    if (levelXpTable) this.levelXpTable = levelXpTable;
-    // int 0x84 NumAllegianceBreaks (132): the 1999 swear cost's multiplier.
-    if (state.serverIntProps) this.allegianceBreaks = state.serverIntProps.get(132) ?? 0;
-    // FAITHFUL.255/CORE.5.b — drive the vitae strip indicator from live
-    // state. In the EoL strip the vitae element is 0x100000f4
-    // (gmUIElement_VitaeIndicator, class 0x10000006): lit 0x060074a0 when
-    // a vitae penalty is active, dark 0x060074a1 otherwise.
-    if (state.vitae) {
-      this.setIndicatorActive('vitae', state.vitae.vitaePenalty > 0);
-    }
-    // Heritage name — resolveHeritageDisplayName() prefers the retail-wording
-    // table (HERITAGE_DISPLAY_NAME_FALLBACK in
-    // packages/renderer/src/utils/heritageDisplayName.ts) over the raw
-    // DAT-loaded HeritageGroupCG.name: the DAT name is a short internal
-    // string that's truncated/enum-like for 4 of 13 heritages ("Gear",
-    // "Tumerok", "Olthoi", "OlthoiAcid") and wrong for a 5th (Shadowbound),
-    // not the canonical retail wording ("Gear Knight", "Aun Tumerok",
-    // "Olthoi Soldier", "Olthoi Spitter", "Umbraen"). The raw DAT name is
-    // only used as a fallback for an unrecognized heritage id.
-    const datHeritageName = this.charGen?.heritageGroups.get(state.heritage)?.name;
-    const heritageName = resolveHeritageDisplayName(state.heritage, datHeritageName);
-    // Per ACE Gender enum (reference/ACE/Source/ACE.Entity/Enum/Gender.cs):
-    //   Invalid = 0, Male = 1, Female = 2.
-    // Pre-FAITHFUL.279 this map was `{ 0: 'Female', 1: 'Male' }` — wrong on
-    // both counts: 0 is Invalid (not Female), and Female=2 was missing entirely
-    // so every female character displayed as the 'Unknown' fallback.
-    const genderMap: Record<number, string> = {
-      [Gender.Male]: 'Male',
-      [Gender.Female]: 'Female',
-    };
+  private skillRowsKey?: object;
+  private skillRowsTable?: Map<number, SkillBase>;
 
-    // Build attribute data from AttributeSystem
-    const attrs: Record<string, { base: number; buffed: number; raises: number; xp?: number }> = {};
-    const attrIds = [
-      // FAITHFUL.601 — ids follow AttributeId (= ACE PropertyAttribute):
-      // Quickness=3, Coordination=4 (previously swapped).
-      { name: 'strength', id: 1 }, { name: 'endurance', id: 2 },
-      { name: 'quickness', id: 3 }, { name: 'coordination', id: 4 },
-      { name: 'focus', id: 5 }, { name: 'self', id: 6 },
-    ];
-    for (const a of attrIds) {
-      const base = state.attributes.getCurrent(a.id);
-      const raises = (state.attributes as any).getRaises?.(a.id) ?? 0;
-      // STATS.enchantments-never-populated — the buffed column is ACE
-      // CreatureAttribute.Current (enchantments applied); pre-fix it was the
-      // base, so a buffed attribute never showed its buffed value/tone.
-      const buffed = state.getAttributeCurrent ? state.getAttributeCurrent(a.id) : base;
-      const xp = state.attributes.getExperienceSpent?.(a.id);
-      attrs[a.name] = { base, buffed, raises, ...(xp !== undefined ? { xp } : {}) };
-    }
+  /** A frame still syncs XP, vitals and raise acknowledgements even when the
+   * full sorted skill list is unchanged. A streamed SkillTable replaces the
+   * map. Optimistic train/raise edits invalidate the rows until the next sync. */
+  private skillRows(state: PlayerStateLike): GameUI['charInfo']['skills'] {
+    const key = state.skillValuesKey;
+    const table = this.skillTable?.skills;
+    if (key && this.skillRowsKey === key && this.skillRowsTable === table) return this.charInfo.skills;
 
     // Build skill data from SkillSystem
     // FAITHFUL.282 — advancement-class label via skillAdvancementClassLabel
@@ -37143,7 +37316,7 @@ export class GameUI {
     // "Specialized Skills" id=78881532, with "Trained" between). Pre-fix
     // this was a hardcoded { 0: 'Unusable', 1: 'Untrained', 2: 'Trained',
     // 3: 'Specialized' } map.
-    const skillList: Array<{ id: number; name: string; status: string; base: number; effective: number; raises: number; sac?: number; pp?: number }> = [];
+    const skillList: GameUI['charInfo']['skills'] = [];
     // CORE.6.c — the census is the FULL DAT SkillTable (0x0E000004), not just
     // the skills the server sent records for. Retail gmSkillUI::RebuildSkillList
     // @ 0049c3a0 iterates the entire SkillBase hash and groups each skill by
@@ -37192,14 +37365,16 @@ export class GameUI {
       // CreatureSkill.Current (buffed attributes, skill enchantments, vitae,
       // augmentations) and base is CreatureSkill.Base, so buffs/debuffs now
       // light the tone and the "(base)" parenthetical.
-      const total = this.skillTable && state.skills.getTotal
+      // PlayerState supplies both values directly. Only compute the
+      // unbuffed fallback when a provider actually needs it.
+      const total = this.skillTable && (!state.getSkillCurrent || !state.getSkillBase) && state.skills.getTotal
         ? state.skills.getTotal(id, this.skillTable.skills, state.attributes)
         : raises;
       const effective = this.skillTable && state.getSkillCurrent
-        ? state.getSkillCurrent(id, this.skillTable.skills)
+        ? state.getSkillCurrent(id, this.skillTable.skills, key?.mods)
         : total;
       const base = this.skillTable && state.getSkillBase
-        ? state.getSkillBase(id, this.skillTable.skills)
+        ? state.getSkillBase(id, this.skillTable.skills, key?.mods)
         : total;
       const pp = hasRecord ? state.skills.getExperienceSpent?.(id) : undefined;
       skillList.push({
@@ -37211,6 +37386,60 @@ export class GameUI {
       });
     }
     skillList.sort((a, b) => a.name.localeCompare(b.name));
+    this.skillRowsKey = key;
+    this.skillRowsTable = table;
+    return skillList;
+  }
+
+  /** Each getter computes the current maximum. Only allocate a new row if
+   * its display or raise data changed, leaving the last rendered row intact. */
+  private vitalRow(state: PlayerStateLike, name: 'health' | 'stamina' | 'mana', id: number): GameUI['charInfo']['vitals'][string] {
+    const { current, max } = state[name];
+    const raises = state.vitals?.getRaises(id) ?? 0;
+    const xp = state.vitals?.getExperienceSpent?.(id);
+    const baseMax = state.getVitalBaseMax?.(id);
+    const prior = this.charInfo?.vitals?.[name];
+    if (prior && prior.current === current && prior.max === max && prior.raises === raises
+      && prior.xp === xp && prior.baseMax === baseMax) return prior;
+    return { current, max, raises, ...(xp !== undefined ? { xp } : {}), ...(baseMax !== undefined ? { baseMax } : {}) };
+  }
+
+  /** Update character info panel data from a PlayerState. */
+  syncFromPlayerState(state: PlayerStateLike, levelXpTable?: bigint[]): void {
+    if (levelXpTable) this.levelXpTable = levelXpTable;
+    // int 0x84 NumAllegianceBreaks (132): the 1999 swear cost's multiplier.
+    if (state.serverIntProps) this.allegianceBreaks = state.serverIntProps.get(132) ?? 0;
+    // FAITHFUL.255/CORE.5.b — drive the vitae strip indicator from live
+    // state. In the EoL strip the vitae element is 0x100000f4
+    // (gmUIElement_VitaeIndicator, class 0x10000006): lit 0x060074a0 when
+    // a vitae penalty is active, dark 0x060074a1 otherwise.
+    if (state.vitae) {
+      this.setIndicatorActive('vitae', state.vitae.vitaePenalty > 0);
+    }
+    // Heritage name — resolveHeritageDisplayName() prefers the retail-wording
+    // table (HERITAGE_DISPLAY_NAME_FALLBACK in
+    // packages/renderer/src/utils/heritageDisplayName.ts) over the raw
+    // DAT-loaded HeritageGroupCG.name: the DAT name is a short internal
+    // string that's truncated/enum-like for 4 of 13 heritages ("Gear",
+    // "Tumerok", "Olthoi", "OlthoiAcid") and wrong for a 5th (Shadowbound),
+    // not the canonical retail wording ("Gear Knight", "Aun Tumerok",
+    // "Olthoi Soldier", "Olthoi Spitter", "Umbraen"). The raw DAT name is
+    // only used as a fallback for an unrecognized heritage id.
+    const datHeritageName = this.charGen?.heritageGroups.get(state.heritage)?.name;
+    const heritageName = resolveHeritageDisplayName(state.heritage, datHeritageName);
+    const attrs: GameUI['charInfo']['attributes'] = {};
+    for (const [name, id] of GameUI.ATTR_ROWS) {
+      const base = state.attributes.getCurrent(id);
+      const raises = state.attributes.getRaises?.(id) ?? 0;
+      // CreatureAttribute.Current includes enchantments even when base is unchanged.
+      const buffed = state.getAttributeCurrent ? state.getAttributeCurrent(id) : base;
+      const xp = state.attributes.getExperienceSpent?.(id);
+      const prior = this.charInfo?.attributes?.[name];
+      attrs[name] = prior && prior.base === base && prior.buffed === buffed && prior.raises === raises && prior.xp === xp
+        ? prior : { base, buffed, raises, ...(xp !== undefined ? { xp } : {}) };
+    }
+
+    const skillList = this.skillRows(state);
 
     // Update character info
     // GAP.14 — XP-to-next-level via the shared XpSystem (ACE
@@ -37236,16 +37465,11 @@ export class GameUI {
       this.statRaiseAwaiting = false;
     }
 
-    const vitalRaise = (id: number): { raises: number; xp?: number } => {
-      const xp = state.vitals?.getExperienceSpent?.(id);
-      const baseMax = state.getVitalBaseMax?.(id);
-      return { raises: state.vitals?.getRaises(id) ?? 0, ...(xp !== undefined ? { xp } : {}), ...(baseMax !== undefined ? { baseMax } : {}) };
-    };
     this.charInfo = {
       name: state.name,
       level: state.level,
       heritage: heritageName,
-      gender: genderMap[state.gender] ?? 'Unknown',
+      gender: state.gender === Gender.Male ? 'Male' : state.gender === Gender.Female ? 'Female' : 'Unknown',
       // VISUAL3.43 — numeric heritage/gender for the allegiance rank-title
       // lookup (the display strings above are DAT names like 'Aun Tumerok',
       // not clean enum keys, so the title helper needs the raw enum values).
@@ -37265,9 +37489,9 @@ export class GameUI {
       // CORE.7 — vital raises (VitalSystem ranks, fed by PlayerDesc +
       // updates) drive the select-to-raise footer's vital XP costs.
       vitals: {
-        health: { current: state.health.current, max: state.health.max, ...vitalRaise(1) },
-        stamina: { current: state.stamina.current, max: state.stamina.max, ...vitalRaise(2) },
-        mana: { current: state.mana.current, max: state.mana.max, ...vitalRaise(3) },
+        health: this.vitalRow(state, 'health', 1),
+        stamina: this.vitalRow(state, 'stamina', 2),
+        mana: this.vitalRow(state, 'mana', 3),
       },
       skills: skillList,
     };
@@ -37631,7 +37855,7 @@ export class GameUI {
     // 0x10000487), font 0x40000015 with 2 px left / right only (0x10000398).
     const wrapWidth = tooltipWrapWidth(geometry.maxWidth, geometry.marginX, geometry.marginX);
     const renderer = this.loadFontRenderer(geometry.font);
-    const run = this.renderACText(text, cssFromArgb(TOOLTIP_TEXT_COLOR_ARGB), 1, wrapWidth, renderer);
+    const run = this.renderACText(text, cssFromArgb(TOOLTIP_TEXT_COLOR_ARGB), { maxWidth: wrapWidth, renderer });
     run.dataset.acFont = geometry.font.toString(16);
     let textW: number; let textH: number;
     if (run instanceof HTMLCanvasElement && renderer) {
@@ -37915,7 +38139,7 @@ export class GameUI {
       if (pressed && !pressedLabel) {
         pressedLabel = pressedRef
           ? this.renderDatText(label, pressedRef, UI_STATE_PRESSED)
-          : this.renderACText(label, AC_COLORS.white, 1, undefined, undefined, pressedOutline);
+          : this.renderACText(label, AC_COLORS.white, { outlineColor: pressedOutline });
       }
       labelWrap.replaceChildren(pressed ? pressedLabel! : restingLabel);
     };
@@ -37975,7 +38199,7 @@ export class GameUI {
       cell.dataset.acContentHeight = String(contentH);
       if (contentH > h) cell.style.height = `${contentH}px`;
       for (const line of layout.lines) {
-        const run = this.renderACText(line.text, color, 1, undefined, renderer, outline);
+        const run = this.renderACText(line.text, color, { renderer, outlineColor: outline });
         Object.assign(run.style, { position: 'absolute', left: `${line.x}px`, top: `${line.y}px`, flexShrink: '0' });
         run.dataset.acLine = line.text;
         cell.appendChild(run);
@@ -37987,7 +38211,7 @@ export class GameUI {
       justifyContent: tpl.hJustify === 1 ? 'center' : (tpl.hJustify === 3 || tpl.hJustify === 5) ? 'flex-end' : 'flex-start',
       alignItems: tpl.vJustify === 1 ? 'center' : (tpl.vJustify === 3 || tpl.vJustify === 5) ? 'flex-end' : 'flex-start',
     });
-    cell.appendChild(this.renderACText(text, color, 1, w, undefined, outline));
+    cell.appendChild(this.renderACText(text, color, { maxWidth: w, outlineColor: outline }));
     return cell;
   }
 

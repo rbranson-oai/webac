@@ -91,6 +91,40 @@ describe('CORE.17.g.b — chat log lines re-wrap at the log\'s new width (happy-
   const wrappedRuns = (line: HTMLElement): HTMLElement[] =>
     [...line.querySelectorAll<HTMLElement>('[data-ac-wrap-text]')];
 
+  it('resizes a chat bitmap in place only while the font and every line break still match', () => {
+    const { ui, chat, setWidth } = makeUI(458);
+    const font = () => ({
+      isReady: true,
+      renderChatBitmap: () => {
+        const canvas = domWindow.document.createElement('canvas');
+        canvas.width = 320;
+        return { canvas, reflowAt: 500 };
+      },
+    });
+    ui.chatFontRenderer = font();
+    ui.optionsSettings.displayTimestamps = false;
+    ui.addSystemMessage('Test text', '#ffffff', 0);
+    const first = wrappedRuns(chat)[0];
+    expect(first.style.objectFit).toBe('none');
+    expect(first.style.width).toBe('454px');
+    setWidth(324);
+    expect(ui.rewrapChatLog(chat)).toBe(1);
+    expect(wrappedRuns(chat)[0]).toBe(first);
+    expect(first.dataset.acWrapWidth).toBe('320');
+    setWidth(504);
+    ui.rewrapChatLog(chat);
+    const wider = wrappedRuns(chat)[0];
+    expect(wider).not.toBe(first);
+    setWidth(450);
+    ui.chatFontRenderer = font();
+    ui.rewrapChatLog(chat);
+    const changed = wrappedRuns(chat)[0];
+    expect(changed).not.toBe(wider);
+    setWidth(308);
+    ui.rewrapChatLog(chat);
+    expect(wrappedRuns(chat)[0]).not.toBe(changed);
+  });
+
   it('a wrapped run records its source text/colour/scale and the width it was laid out at', () => {
     const { ui, chat } = makeUI(458);
     ui.addSystemMessage('For more information on commands supported by this server, type @acehelp', '#80ff7f', 0);

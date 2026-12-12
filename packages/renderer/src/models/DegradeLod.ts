@@ -381,6 +381,7 @@ const _d = new THREE.Vector3();
 const _x = new THREE.Vector3();
 const _y = new THREE.Vector3();
 const _m = new THREE.Matrix4();
+const _cols = [_a, _x, _y];
 const UP = new THREE.Vector3(0, 1, 0);
 // AC local axis (x, y, z) → three.js local axis column (x, z, y); the third
 // column follows the right-handed cyclic order axis → target → third that
@@ -445,9 +446,8 @@ export function billboardRotation(
   if (_x.lengthSq() < 1e-10) return out.copy(worldRotation);
   _x.normalize();
   _y.crossVectors(_a, _x);
-  const cols: THREE.Vector3[] = [];
-  cols[axisSlot] = _a; cols[targetSlot] = _x; cols[thirdSlot] = _y;
-  _m.makeBasis(cols[0], cols[1], cols[2]);
+  _cols[axisSlot] = _a; _cols[targetSlot] = _x; _cols[thirdSlot] = _y;
+  _m.makeBasis(_cols[0], _cols[1], _cols[2]);
   return out.setFromRotationMatrix(_m);
 }
 
